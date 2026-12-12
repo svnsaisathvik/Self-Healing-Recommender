@@ -148,6 +148,66 @@ docker compose logs -f              # JSON log lines
 docker compose down
 ```
 
+## Kubernetes (minikube)
+
+Manifests in `k8s/`, numbered so `kubectl apply -f k8s/` creates them in order.
+
+| File | Creates | Purpose |
+|---|---|---|
+| `00-namespace.yaml` | Namespace `recommender` | Keeps the project's objects together |
+| `10-deployment-stable.yaml` | Deployment `recommender-stable` (`track=stable`) | Main app; rolling update with zero downtime, probes, resource limits, non-root read-only container |
+| `11-deployment-canary.yaml` | Deployment `recommender-canary` (`track=canary`) | 0 pods between deploys, 1 pod while a new version is judged |
+| `20-service.yaml` | NodePort Service `recommender` (port 30080) | One address for all ready pods, stable and canary |
+| `30-hpa.yaml` | HorizontalPodAutoscaler | Stable pods scale 2-6 at 60% of the CPU request |
+
+Key choices:
+
+- **No `replicas:` on the stable Deployment**: the HPA owns the pod count; a fixed number would reset it on every apply.
+- **`maxUnavailable: 0` + readiness on `/ready` + `preStop` sleep**: new pods get traffic only once the model is loaded, and old pods finish in-flight requests before they stop.
+- **Service selects only `app: recommender`**: a ready canary pod automatically gets its share of real traffic (1 pod out of 3-7).
+- **No ConfigMap for fault switches**: `FAULT_*` env vars override `faults.json`, so setting them from Kubernetes would hide the bad build committed to git.
+
+```bash
+minikube start
+minikube addons enable metrics-server                        # CPU metrics for the HPA
+
+# Build and load an image (Jenkins will do this through Docker Hub in Step 6)
+docker build -t recommender:build-1 --build-arg APP_VERSION=build-1 \
+             --build-arg GIT_COMMIT=$(git rev-parse --short HEAD) app/
+minikube image load recommender:build-1
+
+kubectl apply -f k8s/
+kubectl -n recommender get deploy,pods,svc,hpa
+minikube service -n recommender recommender                  # or http://$(minikube ip):30080
+```
+
+Everyday operations:
+
+```bash
+# Roll out a new version (zero downtime) and roll it back
+kubectl -n recommender set image deployment/recommender-stable app=recommender:build-2
+kubectl -n recommender rollout status deployment/recommender-stable
+kubectl -n recommender rollout undo deployment/recommender-stable
+
+# Canary: new version on 1 pod beside the stable ones, then back to 0
+kubectl -n recommender set image deployment/recommender-canary app=recommender:build-2
+kubectl -n recommender scale deployment/recommender-canary --replicas=1
+kubectl -n recommender scale deployment/recommender-canary --replicas=0
+
+# Logs and autoscaling
+kubectl -n recommender logs -l app=recommender --tail=5 --prefix
+kubectl -n recommender get hpa -w
+```
+
+Verified on minikube (Kubernetes v1.37):
+
+| Check | Result |
+|---|---|
+| Rolling update build-1 → build-2 under continuous traffic | 175 / 175 requests returned 200; responses moved from build-1 to build-2 during the rollout |
+| `rollout undo` | Back on build-1 |
+| Canary at 1 pod beside 2 stable | 30 / 90 requests served by the canary, logs carry `track: canary` |
+| HPA under ~50 req/s for 2 min | 2 → 4 → 6 pods within ~30 s of the CPU metric arriving, 6377 / 6377 requests returned 200; back to 2 about 4.5 min after the load stopped |
+
 ## Repository layout
 
 | Path | What lives there |
@@ -165,7 +225,7 @@ docker compose down
 - [x] Step 1: Repo and architecture
 - [x] Step 2: Recommender app
 - [x] Step 3: Tests, Docker, Compose
-- [ ] Step 4: Kubernetes manifests
+- [x] Step 4: Kubernetes manifests
 - [ ] Step 5: Ansible roles + Vault
 - [ ] Step 6: Jenkins pipeline + webhook
 - [ ] Step 7: ELK + Kibana

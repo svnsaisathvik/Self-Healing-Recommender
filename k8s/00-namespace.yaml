@@ -1,0 +1,8 @@
+# Everything for the project lives in one namespace, so it can be listed,
+# watched and deleted as a unit:  kubectl -n recommender get all
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: recommender
+  labels:
+    app.kubernetes.io/part-of: self-protecting-recommender

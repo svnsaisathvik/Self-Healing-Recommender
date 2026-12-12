@@ -1,0 +1,95 @@
+# Stable recommender pods: the version every user gets by default.
+#
+# - No `replicas:` field on purpose. The HPA (30-hpa.yaml) owns the pod count
+#   (2-6); a fixed number here would reset it on every `kubectl apply`.
+# - Rolling update with maxUnavailable 0: a new pod must pass /ready before an
+#   old one is removed, so a refresh during a deploy never hits an outage.
+# - New versions are rolled out by changing the image tag, e.g.
+#     kubectl -n recommender set image deployment/recommender-stable app=recommender:build-2
+#   and undone with: kubectl -n recommender rollout undo deployment/recommender-stable
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recommender-stable
+  namespace: recommender
+  labels:
+    app: recommender
+    track: stable
+    app.kubernetes.io/name: recommender
+    app.kubernetes.io/part-of: self-protecting-recommender
+spec:
+  revisionHistoryLimit: 10          # old versions kept for `rollout undo`
+  minReadySeconds: 5                # a new pod must stay ready 5 s before it counts
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: recommender
+      track: stable
+  template:
+    metadata:
+      labels:
+        app: recommender
+        track: stable
+        app.kubernetes.io/name: recommender
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001            # the `app` user created in the Dockerfile
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: recommender:build-1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: TRACK
+              value: stable
+            - name: POD_NAME        # shown on the page and in every log line
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          resources:
+            requests:               # HPA percentages are relative to this CPU request
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:             # model load; liveness waits until this passes
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:           # only ready pods receive traffic from the Service
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:            # restart the container if the process hangs
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            preStop:                # keep serving while the Service drops this pod,
+              exec:                 # so in-flight requests finish during a rollout
+                command: ["sleep", "5"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

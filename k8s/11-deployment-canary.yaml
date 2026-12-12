@@ -1,0 +1,97 @@
+# Canary recommender: the same image at a newer tag, labelled track=canary.
+#
+# Idle (0 pods) between deploys. During a deploy the pipeline sets the new
+# image and scales this to 1; the shared Service then sends it a share of real
+# traffic (1 pod out of 3-7), and the canary gate compares its logs with the
+# stable pods' logs before deciding PROMOTE or ABORT.
+#
+#   kubectl -n recommender set image deployment/recommender-canary app=recommender:build-2
+#   kubectl -n recommender scale deployment/recommender-canary --replicas=1
+#
+# Not autoscaled: exactly 0 or 1 pod, so its share of traffic stays small.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recommender-canary
+  namespace: recommender
+  labels:
+    app: recommender
+    track: canary
+    app.kubernetes.io/name: recommender
+    app.kubernetes.io/part-of: self-protecting-recommender
+spec:
+  replicas: 0
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: recommender
+      track: canary
+  template:
+    metadata:
+      labels:
+        app: recommender
+        track: canary
+        app.kubernetes.io/name: recommender
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: recommender:build-1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: TRACK
+              value: canary
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

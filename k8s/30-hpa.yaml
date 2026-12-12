@@ -1,0 +1,44 @@
+# Horizontal Pod Autoscaler for the stable pods: 2-6 pods, aiming at 60% of
+# the CPU request (100m) on average. Needs metrics-server:
+#   minikube addons enable metrics-server
+#
+# The watcher (Step 9) relies on this: when errors come from load rather than
+# from a bad build, it leaves the fix to the HPA instead of rolling back.
+#
+# Scale-down waits 60 s (default is 5 min) so the demo shows pods going back
+# down in reasonable time.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: recommender-stable
+  namespace: recommender
+  labels:
+    app: recommender
+    app.kubernetes.io/part-of: self-protecting-recommender
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: recommender-stable
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 15
+    scaleDown:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 30

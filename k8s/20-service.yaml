@@ -1,0 +1,23 @@
+# One address in front of every ready recommender pod, stable and canary.
+# The selector matches only `app: recommender` (not `track`), so a canary pod
+# receives its share of real traffic as soon as it passes /ready.
+#
+# Open in a browser:  minikube service -n recommender recommender
+#             or:     http://$(minikube ip):30080
+apiVersion: v1
+kind: Service
+metadata:
+  name: recommender
+  namespace: recommender
+  labels:
+    app: recommender
+    app.kubernetes.io/part-of: self-protecting-recommender
+spec:
+  type: NodePort
+  selector:
+    app: recommender
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      nodePort: 30080
