@@ -407,7 +407,7 @@ Kibana (Docker) ── data view, saved searches, dashboard        http://localh
 | Logstash pipeline | `infra/elk/logstash/pipeline/recommender.conf` | Ansible copies it to `~/.spe-elk/logstash-pipeline/`, which Logstash mounts and reloads automatically when it changes |
 | Index template, retention | `infra/elasticsearch/` | Field types for `app.*` (status integer, latency float, ...); 1 shard, 0 replicas; delete after 7 days |
 | Filebeat | `infra/filebeat/` (kustomize) | Reads `/var/log/containers/*_recommender_*.log`; read-only RBAC for pod metadata |
-| Kibana objects | `infra/kibana/saved-objects.ndjson` | Data view `recommender-logs-*`, 2 saved searches, 11 charts, 1 dashboard |
+| Kibana objects | `infra/kibana/saved-objects.ndjson` | Data views `recommender-logs-*` and `aiops-events*`, 3 saved searches, 13 charts, 1 dashboard |
 
 **Fields.** The app's JSON keys are stored under `app.` (`app.status`, `app.latency_ms`,
 `app.version`, `app.track`, `app.pod`, ...), so they never clash with the fields Filebeat
@@ -415,7 +415,24 @@ adds (`kubernetes.*`). Example query in Discover: `app.ep : "/recommend" and app
 
 **Dashboard panels.** Requests, error rate, p95 latency, pods serving · requests by version ·
 requests per pod (shows HPA scaling and the canary's share) · p95 latency and error rate,
-stable vs canary · status codes · endpoints table · most-clicked movies · latest 5xx errors.
+stable vs canary · status codes · endpoints table · most-clicked movies · AIOps decision
+counts and decisions over time · AIOps decisions table · latest 5xx errors.
+
+**AIOps timeline.** The four time charts (requests by version, requests per pod, p95 and
+error rate by track) carry markers from the `aiops-events` index, so each curve shows the
+decision that explains it:
+
+| Marker | Decision | Typical picture |
+|---|---|---|
+| Green flag | PROMOTE (canary gate) | The version colour changes in *Requests by version* |
+| Yellow bug | ABORT (canary gate) | A short canary spike in latency or errors, then the canary line stops |
+| Red alert | ROLLBACK (watcher) | Stable p95 or errors climb, the marker, then the line drops back |
+| Blue triangle | SCALE_UP (watcher) | More pods in *Requests per pod*, latency falls |
+
+Hover a marker for the version, component and reason. A numbered circle groups several
+markers that are close together; zoom in to separate them. Below the charts, *AIOps decisions
+in this period* counts the four decisions, and *AIOps decisions over time* stacks every
+decision (including HOLD, WARN, ALERT, RECOVERED, SCALE_RESTORE) per time bucket.
 
 **Access.** Security is off (lab setup, like Vault's missing TLS), so nothing is published to
 the LAN: Kibana and Elasticsearch listen on `127.0.0.1`; Logstash `:5044` and Elasticsearch
@@ -441,6 +458,7 @@ Verified:
 | `setup.yml` second run | 0 changes (idempotent) |
 | 2 min of traffic, then count | 894 request lines in the pods, 894 documents in Elasticsearch (nothing lost) |
 | Dashboard (headless Chrome screenshot) | All 12 panels render; showed the HPA scaling 2 → 6 pods under the test traffic |
+| AIOps timeline (Step 12, headless Chrome, last 6 h) | All 15 panels render; markers line up with the day's 8 promotes, 2 aborts, 4 rollbacks and 4 scale-ups in `aiops-events` |
 | Filebeat restart | Lines read before its pod cache loads lack `kubernetes.*`; Logstash fills namespace/pod from the file name, so they still land in `recommender-logs-*` |
 | `git switch` to a branch without `infra/` | First version mounted the repo folder: git deleted and re-created it, the container kept the old empty folder, Logstash had no pipeline and logs stopped for 20 min (the canary gate then refused build-5). Filebeat kept the backlog: all 6,443 lines arrived after a restart. Now mounted from the copy outside the repo; with the repo folder removed, logs keep arriving |
 
@@ -765,6 +783,82 @@ The 20:24 question needed three prompt fixes:
 2. It then claimed there was no recent release. In fact build-8 was 4 minutes old, so the prompt now says the surge check wins even after a release.
 3. It looked at the latest events instead of 20:24. The prompt now tells it to pass `around="HH:MM"` when a question names a time.
 
+## Run book
+
+Everything runs on one laptop. The sections above explain each part; this one is the
+operator's page: where things are, how to bring the platform up, what to do day to day,
+and what to check when something looks wrong.
+
+### Addresses
+
+| What | Address |
+|---|---|
+| Movie page (stable + canary pods) | `http://$(minikube ip):30080` |
+| Canary gate (`POST /evaluate`, `/health`) | `http://$(minikube ip):30081` |
+| Watcher (`/status`, `/history`, `/policy`) | `http://$(minikube ip):30082` |
+| ChatOps bot | `http://$(minikube ip):30083` |
+| Kibana (opens the *Recommender overview* dashboard) | `http://localhost:5601` |
+| Elasticsearch | `http://localhost:9200` |
+| Jenkins | `http://localhost:8080` |
+| Vault UI | `http://127.0.0.1:8200/ui` |
+
+### Start after a reboot
+
+What comes back by itself: Jenkins (systemd), Elasticsearch, Logstash, Kibana and Vault
+(Docker, `unless-stopped`). What does not: minikube is stopped, Vault is **sealed**, and the
+ngrok address may have changed.
+
+```bash
+. ~/.venvs/spe/bin/activate && export LC_ALL=C.UTF-8
+cd ansible
+ansible-playbook -i inventory.ini setup.yml     # starts minikube, unseals Vault, checks ELK + Filebeat,
+                                                # ends by sending a request and finding it in Elasticsearch
+kubectl -n recommender get pods                 # stable x2, canary-gate, watcher, chatops, traffic-gen: Running
+curl -s http://$(minikube ip):30082/status | python3 -m json.tool | head -20   # watcher verdict OK
+ngrok http 8080                                 # in its own terminal; if the address changed, update the
+                                                # GitHub webhook Payload URL (see CI/CD, step 6)
+```
+
+If any platform pod is missing or crash-looping, re-apply it:
+`ansible-playbook -i inventory.ini platform.yml`.
+
+### Everyday tasks
+
+| Task | How |
+|---|---|
+| Release a change | Push to `main`. Jenkins tests, builds, runs the canary, asks the gate, and promotes or aborts. The verdict is archived as `canary-verdict.json` on the Jenkins run |
+| Follow a release | Jenkins console; Kibana markers (flag = promoted, bug = aborted); the bot's right-hand feed |
+| Put a known version back by hand | `ansible-playbook -i inventory.ini deploy.yml -e image_tag=build-N -e image_source=dockerhub -e deploy_track=stable` |
+| Emergency rollback without Ansible | `kubectl -n recommender rollout undo deployment/recommender-stable` |
+| Stop the watcher from acting (it still decides and records) | `kubectl -n recommender set env deployment/watcher WATCHER_DRY_RUN=true`; the next `platform.yml` run sets it back to `false` |
+| Change a watcher rule or SLO | Edit `aiops/watcher/policy.yaml` and push; the Platform services stage validates and tests it before deploying |
+| Change a secret (Docker Hub token, Groq key) | `ansible-playbook -i inventory.ini vault-secrets.yml`, then `platform.yml` for the Groq key |
+| Load test | `loadtest/locust/run.sh spike 1200` (report in `loadtest/locust/reports/<time>/`) |
+| Find out what happened | Ask the bot (e.g. "what happened at 20:24?"), or `curl -s http://$(minikube ip):30082/history?n=10` |
+| Change the dashboard | Edit in Kibana, export, replace `infra/kibana/saved-objects.ndjson` (see *Logging: ELK + Kibana*) |
+
+### When something looks wrong
+
+| Symptom | Likely cause | Check / fix |
+|---|---|---|
+| Pipeline fails at *Deploy canary* with a Vault error | Vault restarted and is sealed | `setup.yml` (unseals it) |
+| A push does not start a Jenkins run | ngrok stopped or its address changed | GitHub → Settings → Webhooks → *Recent deliveries* shows the failure; restart ngrok and update the Payload URL |
+| Jenkins cannot reach the cluster (`kubectl` errors in the log) | minikube was recreated, so its certificates changed | `ansible-playbook -i inventory.ini jenkins-host.yml -K` |
+| Kibana shows no new data, the gate says it has too few requests, or the watcher reports `NO_DATA` | The log path is broken somewhere | `docker ps` (ELK healthy?), `kubectl -n logging get pods`, `docker logs recommender-logstash`; `setup.yml` re-checks the whole path and stops at the broken step |
+| Canary ABORT on a change that looks harmless | The gate saw a real difference (or a noisy window) | Read the reason in `canary-verdict.json` or the *AIOps decisions* table; ask the bot "why was build-N aborted?" |
+| A rollback nobody expected | Watcher decision | `kubectl -n recommender rollout history deployment/recommender-stable` (reason on the revision), watcher `/history`, or ask the bot |
+| The bot's chat returns an error and its feed shows only one-line template reasons | No Groq key, Groq unreachable, or its rate limit reached | `vault-secrets.yml`, then `platform.yml`; `kubectl -n recommender logs deploy/chatops` |
+| Everything is slow, pods restart | The laptop is short of memory (minikube 3.8 GB + ELK ~3.3 GB + Jenkins ~1 GB) | `docker stats`, `free -h`; close browsers and other apps. The watcher holds rollbacks while it cannot observe the platform, so a stall should not cause one |
+
+### Shut down
+
+```bash
+minikube stop
+docker stop recommender-kibana recommender-logstash recommender-elasticsearch vault
+```
+
+Stopped containers stay stopped after a reboot; `setup.yml` starts them again.
+
 ## Repository layout
 
 | Path | What lives there |
@@ -790,4 +884,4 @@ The 20:24 question needed three prompt fixes:
 - [x] Step 9: Watcher (rollback vs scale)
 - [x] Step 10: Load test vs bad deploy
 - [x] Step 11: ChatOps bot
-- [ ] Step 12: Final dashboard + demo
+- [x] Step 12: AIOps timeline on the dashboard, run book
