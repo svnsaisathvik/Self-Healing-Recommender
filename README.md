@@ -635,6 +635,36 @@ Scaling 6 → 10 pods cut p95 from 2.0 to 1.3 s, but throughput stayed near 1,00
 laptop's 12 cores were also running Locust, Elasticsearch, Kibana and Jenkins. More pods on
 the same machine cannot add capacity, which is exactly what the ceiling and the `ALERT` are for.
 
+### Incident B: a latent bug that passes the canary gate (through Jenkins)
+
+`app/faults.json` set to `{"extra_latency_ms": 400, "delay_seconds": 300}` and pushed
+(build 10): every `/recommend` becomes 400 ms slower, but only once a pod is 5 minutes old.
+The app's tests and the 2-minute canary check run before that, so the pipeline cannot see it.
+That is the point: the gate is the first line of defence, the watcher the second.
+
+| Time (IST) | What happened |
+|---|---|
+| 21:07:24 | Canary gate **PROMOTE**: p95 2.3 ms vs 2.3 ms, 0 errors (bug still asleep) |
+| 21:07:55 | build-10 live on stable; Jenkins build 10 **green** |
+| 21:12 | The stable pods turn 5 minutes old: `/recommend` p95 2.3 → **403 ms** |
+| 21:13:34 | Watcher **ROLLBACK**: `/recommend: p95 403 ms now, 402 ms over 5 min (limit 300 ms). Bad release: build-10 live for 6 min, traffic normal (6.5 req/s vs usual 6.4). Rolling back to build-9` |
+| 21:14 | p95 back to 3.2 ms, every request served by build-9 |
+| 21:15:06 | `RECOVERED` |
+
+Users saw slow recommendations for about 1.5 minutes; nobody touched anything. The
+rollback, with its reason, is in `kubectl rollout history` (revision 21) and in Kibana.
+Build 11 then switched the fault off again.
+
+### Same symptom, different cause, different answer
+
+| | A: traffic spike | B: latent bad release |
+|---|---|---|
+| Symptom | `/recommend` p95 far above 300 ms | `/recommend` p95 above 300 ms |
+| Traffic | 150x usual | normal |
+| Version age | old | 6 minutes |
+| Errors | none | none |
+| Watcher's answer | `HOLD` (autoscaler) → **SCALE_UP** ×2 → `ALERT` at the ceiling → `SCALE_RESTORE` | **ROLLBACK** in < 1 min, `RECOVERED` 90 s later |
+
 ## Repository layout
 
 | Path | What lives there |
@@ -658,6 +688,6 @@ the same machine cannot add capacity, which is exactly what the ceiling and the 
 - [x] Step 7: ELK + Kibana
 - [x] Step 8: Canary gate
 - [x] Step 9: Watcher (rollback vs scale)
-- [ ] Step 10: Load test vs bad deploy
+- [x] Step 10: Load test vs bad deploy
 - [ ] Step 11: ChatOps bot
 - [ ] Step 12: Final dashboard + demo
