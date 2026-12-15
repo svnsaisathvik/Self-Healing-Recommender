@@ -23,7 +23,8 @@ Decision: ABORT if error_rate or latency_p95 fails (clear user-visible harm),
 or if ks_test and isolation_forest both fail (subtler but consistent shift).
 Otherwise PROMOTE. WAIT while the window is shorter than MIN_WINDOW_S or the
 canary has fewer than MIN_SAMPLES requests; after MAX_WAIT_S without enough
-canary traffic, ABORT (an unobserved build is not promoted).
+canary traffic, ABORT (an unobserved build is not promoted). No stable logs at
+all after MIN_WINDOW_S: ABORT at once, the log pipeline is down.
 """
 from __future__ import annotations
 
@@ -134,6 +135,13 @@ def decide(canary: TrackSample, stable: TrackSample, canary_windows: list[Window
            baseline_windows: list[Window], elapsed_s: float) -> dict:
     """Return {"decision": PROMOTE|ABORT|WAIT, "reason": ..., "checks": {...}}."""
     base = {"elapsed_s": round(elapsed_s, 1), "canary": canary.summary(), "stable": stable.summary()}
+
+    # Stable always has traffic (traffic-gen), so no stable logs at all after the
+    # minimum window means the logs are not arriving, not that users are absent.
+    if stable.n == 0 and elapsed_s >= MIN_WINDOW_S:
+        return {**base, "decision": "ABORT", "checks": {},
+                "reason": f"no request logs from stable or canary in {elapsed_s:.0f} s: logs are not "
+                          f"reaching Elasticsearch (check Filebeat and Logstash)"}
 
     enough = canary.n >= MIN_SAMPLES and stable.n >= MIN_SAMPLES
     if elapsed_s < MIN_WINDOW_S or not enough:

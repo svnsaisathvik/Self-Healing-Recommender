@@ -26,6 +26,9 @@ elk_log_index_pattern: recommender-logs-*
 elk_state_dir: "{{ lookup('env', 'HOME') }}/.spe-elk"
 elk_kibana_dashboard_id: recommender-overview
 
+# Logstash's pipeline is copied here and mounted from here (see tasks).
+elk_logstash_pipeline_dir: "{{ elk_state_dir }}/logstash-pipeline"
+
 # After setup, send one request to the app and wait until that exact request
 # shows up in Elasticsearch (proves Filebeat -> Logstash -> Elasticsearch).
 elk_end_to_end_check: true

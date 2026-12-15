@@ -404,7 +404,7 @@ Kibana (Docker) ── data view, saved searches, dashboard        http://localh
 | Piece | Where | Notes |
 |---|---|---|
 | Elasticsearch, Logstash, Kibana 9.5.7 | `infra/elk/docker-compose.yml` | Memory-capped (2 GB / 1 GB / 1.5 GB; ~3.3 GB in use). Restart on their own after a reboot |
-| Logstash pipeline | `infra/elk/logstash/pipeline/recommender.conf` | Reloads automatically when the file changes |
+| Logstash pipeline | `infra/elk/logstash/pipeline/recommender.conf` | Ansible copies it to `~/.spe-elk/logstash-pipeline/`, which Logstash mounts and reloads automatically when it changes |
 | Index template, retention | `infra/elasticsearch/` | Field types for `app.*` (status integer, latency float, ...); 1 shard, 0 replicas; delete after 7 days |
 | Filebeat | `infra/filebeat/` (kustomize) | Reads `/var/log/containers/*_recommender_*.log`; read-only RBAC for pod metadata |
 | Kibana objects | `infra/kibana/saved-objects.ndjson` | Data view `recommender-logs-*`, 2 saved searches, 11 charts, 1 dashboard |
@@ -442,6 +442,7 @@ Verified:
 | 2 min of traffic, then count | 894 request lines in the pods, 894 documents in Elasticsearch (nothing lost) |
 | Dashboard (headless Chrome screenshot) | All 12 panels render; showed the HPA scaling 2 → 6 pods under the test traffic |
 | Filebeat restart | Lines read before its pod cache loads lack `kubernetes.*`; Logstash fills namespace/pod from the file name, so they still land in `recommender-logs-*` |
+| `git switch` to a branch without `infra/` | First version mounted the repo folder: git deleted and re-created it, the container kept the old empty folder, Logstash had no pipeline and logs stopped for 20 min (the canary gate then refused build-5). Filebeat kept the backlog: all 6,443 lines arrived after a restart. Now mounted from the copy outside the repo; with the repo folder removed, logs keep arriving |
 
 ## Canary gate
 
@@ -461,7 +462,9 @@ looks healthy to Kubernetes: only this log-based check stops it.
 ABORT if `error_rate` or `latency_p95` fails, or if `ks_test` **and** `isolation_forest` both fail.
 Every check is one-sided: a canary that is faster or has fewer errors never fails, so a
 performance fix is promoted. WAIT until 2 minutes and ≥ 50 canary requests; ABORT if that
-takes more than 5 minutes (an unobserved build is never promoted). Thresholds are env vars
+takes more than 5 minutes (an unobserved build is never promoted). With no stable logs at
+all after 2 minutes it ABORTs at once and says the log pipeline is down (stable always has
+traffic from traffic-gen). Thresholds are env vars
 (`GATE_*`, see `aiops/canary_gate/analysis.py`).
 
 | Piece | Where |
@@ -469,7 +472,7 @@ takes more than 5 minutes (an unobserved build is never promoted). Thresholds ar
 | Decision rules (pure functions) | `aiops/canary_gate/analysis.py` |
 | HTTP service, Elasticsearch queries | `aiops/canary_gate/main.py` (`POST /evaluate`, NodePort 30081) |
 | Shared helpers (ES client, JSON log) | `aiops/common/` |
-| Tests (12, run in the image's `test` stage) | `aiops/tests/test_canary_gate.py` |
+| Tests (13, run in the image's `test` stage) | `aiops/tests/test_canary_gate.py` |
 | Background traffic (~5 visits/s) | `loadtest/traffic_gen/` |
 | Manifests | `k8s/platform/` |
 

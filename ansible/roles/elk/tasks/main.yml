@@ -20,6 +20,27 @@
   ansible.builtin.set_fact:
     elk_cluster_ip: "{{ elk_network.network.IPAM.Config[0].Gateway }}"
 
+- name: Create the local state folder
+  ansible.builtin.file:
+    path: "{{ elk_state_dir }}"
+    state: directory
+    mode: "0700"
+
+# Logstash reads its pipeline from a copy outside the repository, so switching
+# git branches (which can delete and re-create infra/) never pulls it from under
+# the running container. Logstash reloads the copy by itself when it changes.
+- name: Create the folder for Logstash's pipeline
+  ansible.builtin.file:
+    path: "{{ elk_logstash_pipeline_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Copy the Logstash pipeline there
+  ansible.builtin.copy:
+    src: "{{ elk_compose_dir }}/logstash/pipeline/"
+    dest: "{{ elk_logstash_pipeline_dir }}/"
+    mode: "0644"
+
 - name: Start Elasticsearch, Logstash and Kibana (waits until all three are healthy)
   community.docker.docker_compose_v2:
     project_src: "{{ elk_compose_dir }}"
@@ -29,6 +50,7 @@
     wait_timeout: 600
   environment:
     ELK_CLUSTER_IP: "{{ elk_cluster_ip }}"
+    LOGSTASH_PIPELINE_DIR: "{{ elk_logstash_pipeline_dir }}"
 
 # ------------------------------------------- index settings and retention
 # Each JSON file's hash is stored in its _meta, so a PUT happens only when the
@@ -85,12 +107,6 @@
   changed_when: true
 
 # ------------------------------------------------- Kibana data view + dashboard
-- name: Create the local state folder
-  ansible.builtin.file:
-    path: "{{ elk_state_dir }}"
-    state: directory
-    mode: "0700"
-
 - name: Read the hash of the last imported Kibana objects
   ansible.builtin.slurp:
     src: "{{ elk_state_dir }}/kibana-objects.sha1"

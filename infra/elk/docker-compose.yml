@@ -54,7 +54,11 @@ services:
       LOG_LEVEL: warn
     mem_limit: 1g
     volumes:
-      - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
+      # Ansible copies the pipeline to ~/.spe-elk/logstash-pipeline and points
+      # LOGSTASH_PIPELINE_DIR there: a folder inside the repo can be deleted and
+      # re-created by `git switch`, which leaves the container mounted to the
+      # old, empty folder (Logstash then has no pipeline and logs stop).
+      - ${LOGSTASH_PIPELINE_DIR:-./logstash/pipeline}:/usr/share/logstash/pipeline:ro
     ports:
       - "${ELK_CLUSTER_IP}:5044:5044"
     depends_on:

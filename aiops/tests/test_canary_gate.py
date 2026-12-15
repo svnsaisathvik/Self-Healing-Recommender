@@ -79,6 +79,13 @@ def test_waits_for_enough_canary_requests_then_gives_up():
     assert r["decision"] == "ABORT" and "not enough traffic" in r["reason"]
 
 
+def test_no_logs_at_all_aborts_early_and_says_why():
+    empty = TrackSample()
+    assert decide(empty, empty, [], [], elapsed_s=60)["decision"] == "WAIT"
+    r = decide(empty, empty, [], [], elapsed_s=analysis.MIN_WINDOW_S + 1)
+    assert r["decision"] == "ABORT" and "not reaching Elasticsearch" in r["reason"]
+
+
 # ------------------------------------------------------------------ endpoint
 def _doc(track, status=200, ep="/recommend", latency=3.0, ts=None, version="build-9"):
     return {"@timestamp": ts or "2026-12-15T12:00:30.000Z",
