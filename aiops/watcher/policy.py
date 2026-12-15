@@ -54,6 +54,7 @@ class Policy:
     anomaly_min_error_increase: float
     release_window_min: float
     surge_ratio: float
+    slow_observation_s: float
     dry_run: bool
     cooldown_s: int
     max_actions_per_hour: int
@@ -156,7 +157,7 @@ def parse(data: dict) -> Policy:
     latency_ep = anomaly.get("latency_endpoint")
     if not isinstance(latency_ep, str) or not latency_ep.startswith("/"):
         raise PolicyError("anomaly.latency_endpoint: must be a path starting with /")
-    diag = _section(data, "diagnosis", {"release_window_min", "surge_ratio"})
+    diag = _section(data, "diagnosis", {"release_window_min", "surge_ratio", "slow_observation_s"})
     act = _section(data, "actions", {"dry_run", "cooldown_s", "max_per_hour", "rollback", "scale"})
     rollback = _section(act, "rollback", {"enabled"}, "actions.")
     scale = _section(act, "scale", {"enabled", "step", "ceiling", "restore_after_calm_min"}, "actions.")
@@ -190,6 +191,7 @@ def parse(data: dict) -> Policy:
         anomaly_min_error_increase=_num(anomaly, "min_error_increase", "anomaly.", 0, 1),
         release_window_min=_num(diag, "release_window_min", "diagnosis.", 1, 7 * 24 * 60),
         surge_ratio=_num(diag, "surge_ratio", "diagnosis.", 1.05, 100),
+        slow_observation_s=_num(diag, "slow_observation_s", "diagnosis.", 0.5, 120),
         dry_run=dry_run,
         cooldown_s=_num(act, "cooldown_s", "actions.", 0, 24 * 3600, integer=True),
         max_actions_per_hour=_num(act, "max_per_hour", "actions.", 1, 60, integer=True),

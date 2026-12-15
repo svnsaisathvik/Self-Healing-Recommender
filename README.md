@@ -548,7 +548,10 @@ Load is checked before release age: if traffic itself changed, rolling back good
 would not help.
 
 **Guards.** One action, then a 5 min cooldown (its effect must reach the logs first;
-problems seen during the cooldown are `HOLD`, not blamed on the restored version). At most
+problems seen during the cooldown are `HOLD`, not blamed on the restored version). No
+rollback while the window includes a moment when the watcher could not observe the platform
+itself (Kubernetes API or Elasticsearch failing or slower than 5 s): then the machine, not the
+release, is the likely cause. At most
 4 actions per hour, then `ALERT`. It never rolls back its own rollback (it re-uses the old
 ReplicaSet and marks it with annotations), never rolls back to the image it removed, and
 waits while a rollout is in progress. `actions.dry_run: true` (or env `WATCHER_DRY_RUN=true`)
@@ -565,7 +568,7 @@ Deployment and autoscaler, and `list` ReplicaSets. Nothing else, no Secrets.
 | Kubernetes API (standard library, in-cluster token) | `aiops/watcher/kube.py` |
 | Guards, events, loop | `aiops/watcher/engine.py` |
 | HTTP: `/status`, `/history`, `/policy`, `POST /check` (NodePort 30082) | `aiops/watcher/main.py` |
-| Tests (40, in the image's `test` stage) | `aiops/tests/test_watcher.py` |
+| Tests (42, in the image's `test` stage) | `aiops/tests/test_watcher.py` |
 | Deployment, Service, ServiceAccount, Role | `k8s/platform/watcher.yaml` |
 
 Every action, alert, warning and recovery goes to the `aiops-events` index (Kibana's AIOps
@@ -589,7 +592,48 @@ Verified on the cluster (local images):
 | `platform.yml` | Builds + tests the watcher; its first check returned `OK` with real cluster and log data (RBAC and Elasticsearch both reachable) |
 | Jenkins build #7 | Watcher built, tested and pushed to Docker Hub by the pipeline; first verdict `OK`; build-7 promoted |
 | Noise found after build #7 | The hour before was so steady that p95 3.0 → 3.4 ms counted as unusual: a `WARN` on a normal deploy. Windows now count as worse only by a margin a user would notice (`anomaly.min_latency_increase_ms`, `min_error_increase`); test added |
+| False rollback (20:08-20:10 IST) | The whole laptop stalled for 2 min: the watcher's own Kubernetes API calls timed out 3 times, every endpoint (even `/feedback`, which does no work) went from ~1 ms to ~900 ms. When the API answered again the watcher saw slow requests, normal traffic and a 9-minute-old build-7, and **rolled back a healthy build**. Fix: while the 5-min window includes a time when the watcher itself could not observe the platform (failed, or slower than `diagnosis.slow_observation_s`), it holds instead of blaming the release; test replays this incident |
 | Lesson from the load test | The first load tool kept its 128 connections open. A Service balances **connections**, not requests, so all traffic stayed on the 2 original pods (one throttled in 2,556 of 3,356 CPU periods) while the 6 new pods idled. Clients that reconnect spread over all pods: throughput 315 → 850 req/s |
+
+## Load test (Locust) and the two incidents
+
+Step 10 checks the claim that the platform tells **load problems** apart from **bad
+releases**. Both incidents below have the same symptom, a slow `/recommend`, but different
+causes, so the watcher must answer differently.
+
+### Locust
+
+`loadtest/locust/locustfile.py`: each simulated user behaves like someone on the page:
+opens it, picks a user id, asks for recommendations 3-8 times with 0.5-1.5 s of thinking
+in between, clicks some of them (`POST /feedback`), leaves, and comes back. About one request
+per second per user. Every visit starts on a **new connection**: a Service balances
+connections, not requests, so clients that hold one connection forever never reach the
+pods the autoscaler adds (found the hard way, see the watcher section).
+
+```bash
+loadtest/locust/run.sh ui              # web UI on http://localhost:8089, choose users by hand
+loadtest/locust/run.sh spike 1200      # headless: ramp 2 min, hold 7 min (HOLD_S), ramp down 1 min
+                                       # HTML report + CSV in loadtest/locust/reports/<time>/
+```
+
+Locust runs in Docker (`locustio/locust:2.48.0`, pinned) on the host network, 4 worker
+processes. Reports are not committed (`.gitignore`); copy the one you want into the report.
+
+### Incident A: traffic spike (Locust, 1200 users)
+
+| Time (IST) | Locust | Cluster | Watcher |
+|---|---|---|---|
+| 20:22 | 580 users, 385 req/s, p95 470 ms | autoscaler 2 → 6 | `HOLD`: load problem, the autoscaler is adding pods |
+| 20:24 | 1200 users, 1071 req/s, p95 2.0 s | 6/6 pods at their CPU limit | **SCALE_UP** max 6 → 8 |
+| 20:29 | 957 req/s, p95 1.5 s | 8/8 | **SCALE_UP** 8 → 10 (ceiling) |
+| 20:34 | 1051 req/s, p95 1.3 s | 10/10 | **ALERT**: at the ceiling of 10 pods, needs a human |
+| 20:35 | ramping down | | `OK` (SLOs met again even at 837 req/s) |
+| 20:46 | | autoscaler back to 2 pods | **SCALE_RESTORE** after 10 calm minutes: max back to 6 |
+
+701,605 requests, 71 failed (0.01%, connection refused/closed while pods came and went).
+Scaling 6 → 10 pods cut p95 from 2.0 to 1.3 s, but throughput stayed near 1,000 req/s: the
+laptop's 12 cores were also running Locust, Elasticsearch, Kibana and Jenkins. More pods on
+the same machine cannot add capacity, which is exactly what the ceiling and the `ALERT` are for.
 
 ## Repository layout
 
@@ -600,7 +644,7 @@ Verified on the cluster (local images):
 | `k8s/` | Kubernetes manifests (app); `k8s/platform/`: canary gate, watcher (+ its RBAC), traffic generator |
 | `ansible/` | Playbooks and roles (setup + deployment) |
 | `infra/` | ELK stack (Compose + Logstash pipeline), index template, Filebeat manifests, Kibana dashboard |
-| `loadtest/` | `traffic_gen/` (always-on background users); Locust load test later |
+| `loadtest/` | `traffic_gen/` (always-on background users); `locust/` (load test, `run.sh`) |
 | `Jenkinsfile` | CI/CD pipeline |
 
 ## Progress

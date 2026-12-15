@@ -269,6 +269,34 @@ def test_old_errors_after_a_rollback_do_not_blame_the_restored_version():
     assert [e["decision"] for e in events] == ["ROLLBACK", "HOLD", "ALERT"]
 
 
+def test_platform_stall_is_not_blamed_on_the_release():
+    # Replays 15 Dec 14:38-14:40 UTC: the Kubernetes API timed out for 2 minutes
+    # (the whole laptop stalled), then answered again with every endpoint slow.
+    # The first version rolled back healthy build-7; now it waits.
+    w, k, events, clock, holder = make_watcher(snapshot(**BAD_RELEASE), cluster())
+    real_fetch = w.fetch
+
+    def stalled(_):
+        raise TimeoutError("The handshake operation timed out")
+    w.fetch = stalled
+    assert w.tick()["decision"] == "ERROR"
+    w.fetch = real_fetch
+    clock.t += 120
+    r = w.tick()
+    assert r["decision"] == "HOLD" and r["intended"] == "ROLLBACK" and "platform itself" in r["reason"]
+    assert k.calls == []
+    clock.t += POLICY.long_s + POLICY.ingest_lag_s     # stall out of the windows, still failing: it is the release
+    assert w.tick()["decision"] == "ROLLBACK"
+
+
+def test_slow_observation_also_counts_as_platform_trouble():
+    w, k, _, _, _ = make_watcher(snapshot(**BAD_RELEASE), cluster())
+    ticks = iter([0.0, POLICY.slow_observation_s + 1])     # observing took longer than allowed
+    w.timer = lambda: next(ticks)
+    r = w.tick()
+    assert r["decision"] == "HOLD" and k.calls == []
+
+
 def test_dry_run_records_but_changes_nothing():
     pol = policy_mod.parse({**copy.deepcopy(RAW), "actions": {**RAW["actions"], "dry_run": True}})
     w, k, events, _, _ = make_watcher(snapshot(**BAD_RELEASE), cluster(), pol)

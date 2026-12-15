@@ -23,3 +23,6 @@ Thumbs.db
 
 # Canary gate verdict written by ansible/canary-verdict.yml (archived by Jenkins)
 canary-verdict.json
+
+# Locust run output (HTML report + CSV), one folder per run
+loadtest/locust/reports/

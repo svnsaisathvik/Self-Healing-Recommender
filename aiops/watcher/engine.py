@@ -1,6 +1,12 @@
 """One watcher check (tick): metrics -> layers -> diagnosis -> guards -> act -> record.
 
 Guards around every action (ROLLBACK, SCALE_UP, SCALE_RESTORE):
+  platform      no ROLLBACK while the windows include a time when the watcher
+                itself could not observe the platform (Kubernetes API or
+                Elasticsearch failing or slower than slow_observation_s): then
+                the whole laptop was struggling and slow requests say nothing
+                about the release (seen live: a 2-minute host stall made build-7
+                look slow and it was rolled back although it was healthy)
   cooldown      no new action until cooldown_s after the last one, so the
                 previous action's effect has time to show in the logs
   hourly cap    more than max_per_hour actions means something is fighting
@@ -37,8 +43,11 @@ class Kube(Protocol):
 
 class Watcher:
     def __init__(self, policy: Policy, fetch: Callable[[Policy], Snapshot], kube: Kube,
-                 write_event: Callable[..., object], clock: Callable[[], float] = time.time):
+                 write_event: Callable[..., object], clock: Callable[[], float] = time.time,
+                 timer: Callable[[], float] = time.monotonic):
         self.policy, self.fetch, self.kube, self.write_event, self.clock = policy, fetch, kube, write_event, clock
+        self.timer = timer                          # measures how long observing takes
+        self.platform_trouble_at: float | None = None
         self.lock = threading.Lock()
         self.last: dict | None = None
         self.history: deque[dict] = deque(maxlen=200)
@@ -73,13 +82,18 @@ class Watcher:
         with self.lock:
             now = self.clock()
             stamp = datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            started = self.timer()
             try:
                 snap = self.fetch(self.policy)
                 cluster = self.kube.state()
             except Exception as exc:          # ES or API server unreachable: report, never act blind
+                self.platform_trouble_at = now
                 result = {"ts": stamp, "decision": "ERROR", "reason": f"cannot observe: {exc}"}
                 self._finish(result, now)
                 return result
+            observe_s = self.timer() - started
+            if observe_s > self.policy.slow_observation_s:
+                self.platform_trouble_at = now
 
             breaches = detect.find_breaches(self.policy, snap)
             anomaly = detect.check_anomaly(self.policy, snap)
@@ -90,7 +104,16 @@ class Watcher:
 
             executed, intended = False, None
             since_action = now - self.actions[-1] if self.actions else None
-            if (d.decision == "ALERT" and breaches and since_action is not None
+            trouble_age = None if self.platform_trouble_at is None else now - self.platform_trouble_at
+            window = self.policy.long_s + self.policy.ingest_lag_s
+            if d.decision == "ROLLBACK" and trouble_age is not None and trouble_age < window:
+                intended = d.decision
+                d = Decision("HOLD", "; ".join(b.detail for b in breaches)
+                             + f". Would roll back {cluster.version}, but {trouble_age:.0f} s ago the platform itself "
+                               f"was degraded (the watcher could not observe it in time): these slow or failed "
+                               f"requests may come from the machine, not the release. Judging again once the "
+                               f"windows cover only healthy time ({window - trouble_age:.0f} s)", d.target)
+            elif (d.decision == "ALERT" and breaches and since_action is not None
                     and since_action < self.policy.cooldown_s):
                 # The windows still hold logs from before the last action (e.g. the
                 # rolled-back pods' errors): judging them now would blame the
@@ -130,6 +153,8 @@ class Watcher:
                 "versions": snap.versions, "window_end": snap.end,
                 "cluster": cluster.as_dict(),
                 "calm_for_s": round(now - self.calm_since) if self.calm_since else 0,
+                "observe_s": round(observe_s, 3),
+                "platform_trouble_s_ago": None if trouble_age is None else round(trouble_age),
             }
             self._finish(result, now)
             return result

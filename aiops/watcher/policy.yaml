@@ -58,6 +58,10 @@ anomaly:                    # layer 3: Isolation Forest on [requests/s, 5xx shar
 diagnosis:
   release_window_min: 30    # a stable version live for less than this is the suspect
   surge_ratio: 1.5          # traffic this many times the usual level = load problem
+  slow_observation_s: 5     # the watcher's own check (Kubernetes API + Elasticsearch)
+                            # failing or taking longer than this = the platform itself is
+                            # degraded; while that time is inside the long window, slow
+                            # requests are not blamed on the release (no ROLLBACK)
 
 # ------------------------------------------------------------------ actions
 actions:
