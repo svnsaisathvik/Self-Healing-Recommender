@@ -1,0 +1,44 @@
+# Background users: ~5 visits/s to the recommender Service, so the canary gate
+# and the watcher always have fresh logs. Exactly one pod (more = more load).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traffic-gen
+  labels:
+    app: traffic-gen
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate                 # never two generators at once
+  selector:
+    matchLabels:
+      app: traffic-gen
+  template:
+    metadata:
+      labels:
+        app: traffic-gen
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: traffic
+          image: traffic-gen
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: TARGET_URL
+              value: http://recommender.recommender.svc.cluster.local
+            - name: RPS
+              value: "5"
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits:   { cpu: 200m, memory: 96Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

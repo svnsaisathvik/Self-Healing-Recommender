@@ -1,0 +1,52 @@
+{
+  "index_patterns": ["recommender-logs-*", "platform-logs-*"],
+  "priority": 200,
+  "_meta": { "description": "Field types for the app's JSON log lines (app.*) and Filebeat metadata" },
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "refresh_interval": "5s",
+      "index.lifecycle.name": "recommender-logs-retention"
+    },
+    "mappings": {
+      "dynamic_templates": [
+        {
+          "strings_as_keyword": {
+            "match_mapping_type": "string",
+            "mapping": { "type": "keyword", "ignore_above": 1024 }
+          }
+        }
+      ],
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "message":    { "type": "text" },
+        "app": {
+          "properties": {
+            "event":          { "type": "keyword" },
+            "req":            { "type": "keyword" },
+            "method":         { "type": "keyword" },
+            "ep":             { "type": "keyword" },
+            "user":           { "type": "long" },
+            "status":         { "type": "integer" },
+            "latency_ms":     { "type": "float" },
+            "cold_start":     { "type": "boolean" },
+            "results":        { "type": "integer" },
+            "movie":          { "type": "long" },
+            "action":         { "type": "keyword" },
+            "error":          { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 512 } } },
+            "level":          { "type": "keyword" },
+            "message":        { "type": "text" },
+            "users":          { "type": "integer" },
+            "movies":         { "type": "integer" },
+            "faults_enabled": { "type": "boolean" },
+            "version":        { "type": "keyword" },
+            "commit":         { "type": "keyword" },
+            "track":          { "type": "keyword" },
+            "pod":            { "type": "keyword" }
+          }
+        }
+      }
+    }
+  }
+}

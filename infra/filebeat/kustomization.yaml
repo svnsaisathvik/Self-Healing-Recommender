@@ -1,0 +1,17 @@
+# Filebeat DaemonSet for minikube:  kubectl apply -k infra/filebeat/
+# (Ansible applies it in the "elk" role.) The ConfigMap name gets a hash of
+# filebeat.yml, so changing the config restarts the pods automatically.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: logging
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - daemonset.yaml
+configMapGenerator:
+  - name: filebeat-config
+    files:
+      - filebeat.yml
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: self-protecting-recommender

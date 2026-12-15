@@ -1,0 +1,9 @@
+{
+  "policy": {
+    "_meta": { "description": "Recommender logs: delete daily indices after 7 days (laptop disk)" },
+    "phases": {
+      "hot":    { "min_age": "0ms", "actions": {} },
+      "delete": { "min_age": "7d",  "actions": { "delete": {} } }
+    }
+  }
+}

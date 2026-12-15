@@ -222,17 +222,23 @@ on this machine (`inventory.ini` has only `localhost`).
 | `prerequisites` | Checks docker, kubectl, minikube and the Python libraries; stops early with a clear message |
 | `minikube` | Starts the cluster if it is down, enables `metrics-server`, checks the kubectl context |
 | `vault` | Runs Vault in Docker, initialises it (first run), unseals it, enables KV v2 + audit log, writes the read-only `deployer` policy, creates the `deployer` AppRole, and checks that role can read but not write |
-| `recommender` | Gets the image into the cluster (local load or Docker Hub push), applies `k8s/` with that image tag, waits for the rollout, then checks `/version` reports the new build |
+| `recommender` | Gets the image into the cluster (local load or Docker Hub push), applies `k8s/` with that image (`deploy_track=stable`: every stable pod, canary to 0; `deploy_track=canary`: one canary pod, stable unchanged), waits for the rollout, then checks `/version` reports the new build |
+| `elk` | Starts Elasticsearch, Logstash and Kibana (`infra/elk/`), installs the index template and 7-day retention, imports the Kibana dashboard, deploys Filebeat to minikube, then checks one request reaches Elasticsearch |
+| `platform` | Builds, tests and publishes the canary-gate and traffic-gen images when their sources change (tag `src-<hash>`), applies `k8s/platform/` |
+| `canary_verdict` | Finds when the canary pod became ready, polls the gate until it decides; on ABORT removes the canary and fails |
+| `dockerhub` | Shared: reads the Docker Hub token from Vault with the AppRole, logs in (and out, `tasks_from: logout`) |
 | `jenkins_host` | One-time, with sudo: gives the `jenkins` user Docker access, a kubectl binary matching the cluster, a kubeconfig for minikube, and `python3-venv`; its handler restarts Jenkins only if the group membership changed |
 
 ### Playbooks
 
 | Playbook | When |
 |---|---|
-| `setup.yml` | Once, and after a reboot (Vault restarts sealed; this unseals it). Safe to re-run |
+| `setup.yml` | Once, and after a reboot (Vault restarts sealed; this unseals it). Also starts/updates the ELK stack and Filebeat. Safe to re-run |
 | `vault-secrets.yml` | When a secret changes. Prompts for the Docker Hub username/token and Groq key (hidden input) |
-| `deploy.yml` | Every release; the Jenkins pipeline runs it |
-| `site.yml` | `setup.yml` then `deploy.yml` |
+| `platform.yml` | Every release (Jenkins), or by hand after changing `aiops/` or `loadtest/traffic_gen/` |
+| `deploy.yml` | Every release, twice: `deploy_track=canary`, then (after PROMOTE) `deploy_track=stable` |
+| `canary-verdict.yml` | Every release, between the two deploys: waits for the gate's verdict |
+| `site.yml` | `setup.yml`, `platform.yml`, then `deploy.yml` |
 | `jenkins-host.yml` | Once before the first pipeline run (`-K` for the sudo password); again if minikube is recreated |
 
 ### Vault
@@ -282,20 +288,23 @@ Verified:
 | `deploy.yml` with a new build-3 | Image loaded into minikube, rolled out, build-3 live |
 | `deploy.yml` with an image that was never built | Stops before touching the cluster, says how to build it |
 
-Not yet run: the `image_source=dockerhub` path, which needs your real Docker Hub token in Vault.
+The `image_source=dockerhub` path is verified through the Jenkins pipeline (next section).
 
 ## CI/CD: Jenkins + GitHub webhook
 
-Every push to `main` on GitHub builds, tests, publishes and deploys the app, and a browser
-refresh then shows the new build number.
+Every push to `main` on GitHub builds and tests the app, runs it as a **canary** beside the
+current version, and releases it to every pod only if the canary gate says PROMOTE. A
+browser refresh then shows the new build number.
 
 ```
 git push ─► GitHub ─webhook─► ngrok (public URL) ─► Jenkins :8080 ─► Jenkinsfile
-   Checkout ─► Test (pytest in Docker) ─► Build image ─► Ansible tools ─► Push & deploy
-                                                                            │
-          Vault (Docker Hub token) ◄── ansible-playbook deploy.yml ◄────────┘
-          Docker Hub ◄── push <user>/recommender:build-N
-          minikube   ◄── rolling update, then /version must report build-N
+   Checkout ─► Test ─► Build image ─► Ansible tools ─► Platform services
+      ─► Deploy canary ─► Canary analysis ─► Promote
+                │               │               │
+                │   canary gate: PROMOTE / ABORT (2 min of logs from Elasticsearch)
+                ▼                               ▼
+   build-N on 1 canary pod            rolling update of every stable pod to build-N
+   (stable pods unchanged)            canary back to 0 pods
 ```
 
 | Stage | Does | Fails when |
@@ -304,7 +313,10 @@ git push ─► GitHub ─webhook─► ngrok (public URL) ─► Jenkins :8080 
 | Test | `docker build --target test`: trains the model and runs the 34 tests | Any test fails |
 | Build image | Runtime image `recommender:build-N`, with `APP_VERSION=build-N` and the commit id baked in | Build error |
 | Ansible tools | Creates (first run) or tops up the Ansible venv in `$JENKINS_HOME/venvs/ansible` | Package install error |
-| Push & deploy | `deploy.yml -e image_source=dockerhub`: Docker Hub token from Vault, push, rolling update, smoke test | Push refused, rollout stuck, or `/version` never shows build-N |
+| Platform services | `platform.yml`: canary gate + traffic generator; rebuilds (and tests) an image only if its source folder changed | Gate tests fail, rollout stuck |
+| Deploy canary | `deploy.yml -e deploy_track=canary`: Docker Hub token from Vault, push, build-N on one canary pod | Push refused, canary never ready (it is then removed) |
+| Canary analysis | `canary-verdict.yml`: asks the gate every 10 s until it decides (≥ 2 min); archives `canary-verdict.json` | **ABORT**: canary removed, build red with the gate's reason |
+| Promote | `deploy.yml -e deploy_track=stable`: rolling update of the stable pods, canary to 0, smoke test | Rollout stuck, or `/version` never shows build-N |
 
 Afterwards the pipeline deletes its test image and older Jenkins-built images (label
 `built-by=jenkins`); the cluster pulls any version it needs from Docker Hub.
@@ -360,16 +372,144 @@ logs in, pushes, and logs out.
 The free ngrok address changes each time ngrok restarts unless you use your static domain;
 if it changes, update the webhook's Payload URL.
 
+Verified:
+
+| Check | Result |
+|---|---|
+| Manual runs (#1, #2) | Green; `build-1` and `build-2` on Docker Hub, `build-2` rolled out to minikube |
+| Push to `main` (#3) | Started by the webhook ("Started by GitHub push"), green, `build-3` pushed and live; the page showed the changed heading |
+| Vault credentials | Jenkins logged in with the `deployer` AppRole and read the Docker Hub token; the token never appears in Jenkins |
+
+## Logging: ELK + Kibana
+
+Every request the recommender serves becomes one document in Elasticsearch, and the
+Kibana dashboard *Recommender overview* charts them. The AIOps services (Steps 8-11) read
+the same documents.
+
+```
+recommender pods ── stdout (one JSON line per request)
+      │
+Filebeat DaemonSet (minikube, namespace logging) ── adds pod, namespace, labels
+      │  host.minikube.internal:5044
+Logstash (Docker) ── parses JSON into app.*, uses the app's timestamp, routes by pod
+      │
+Elasticsearch (Docker) ── daily indices recommender-logs-YYYY.MM.dd, kept 7 days
+      │
+Kibana (Docker) ── data view, saved searches, dashboard        http://localhost:5601
+```
+
+`http://localhost:5601` opens the dashboard directly. (Kibana's own start page,
+*Elasticsearch home*, calls the security API, which is off here, so the role replaces it.)
+
+| Piece | Where | Notes |
+|---|---|---|
+| Elasticsearch, Logstash, Kibana 9.5.7 | `infra/elk/docker-compose.yml` | Memory-capped (2 GB / 1 GB / 1.5 GB; ~3.3 GB in use). Restart on their own after a reboot |
+| Logstash pipeline | `infra/elk/logstash/pipeline/recommender.conf` | Reloads automatically when the file changes |
+| Index template, retention | `infra/elasticsearch/` | Field types for `app.*` (status integer, latency float, ...); 1 shard, 0 replicas; delete after 7 days |
+| Filebeat | `infra/filebeat/` (kustomize) | Reads `/var/log/containers/*_recommender_*.log`; read-only RBAC for pod metadata |
+| Kibana objects | `infra/kibana/saved-objects.ndjson` | Data view `recommender-logs-*`, 2 saved searches, 11 charts, 1 dashboard |
+
+**Fields.** The app's JSON keys are stored under `app.` (`app.status`, `app.latency_ms`,
+`app.version`, `app.track`, `app.pod`, ...), so they never clash with the fields Filebeat
+adds (`kubernetes.*`). Example query in Discover: `app.ep : "/recommend" and app.status >= 500`.
+
+**Dashboard panels.** Requests, error rate, p95 latency, pods serving · requests by version ·
+requests per pod (shows HPA scaling and the canary's share) · p95 latency and error rate,
+stable vs canary · status codes · endpoints table · most-clicked movies · latest 5xx errors.
+
+**Access.** Security is off (lab setup, like Vault's missing TLS), so nothing is published to
+the LAN: Kibana and Elasticsearch listen on `127.0.0.1`; Logstash `:5044` and Elasticsearch
+`:9200` are also published on the minikube network gateway (`192.168.49.1`), which only
+this laptop and the cluster can reach.
+
+**Changing the dashboard.** Edit it in Kibana, then *Stack Management → Saved objects →*
+select *Recommender overview* → *Export* (include related objects) and replace
+`infra/kibana/saved-objects.ndjson`. `setup.yml` re-imports it when the file changes.
+
+```bash
+cd ansible && ansible-playbook -i inventory.ini setup.yml          # starts / updates everything
+curl -s 'localhost:9200/_cat/indices/recommender-logs-*?v'          # daily indices
+kubectl -n logging logs ds/filebeat                                # Filebeat (warnings only)
+docker logs recommender-logstash                                   # Logstash
+```
+
+Verified:
+
+| Check | Result |
+|---|---|
+| `setup.yml` end-to-end check | Request id sent to the app found in Elasticsearch within ~20 s |
+| `setup.yml` second run | 0 changes (idempotent) |
+| 2 min of traffic, then count | 894 request lines in the pods, 894 documents in Elasticsearch (nothing lost) |
+| Dashboard (headless Chrome screenshot) | All 12 panels render; showed the HPA scaling 2 → 6 pods under the test traffic |
+| Filebeat restart | Lines read before its pod cache loads lack `kubernetes.*`; Logstash fills namespace/pod from the file name, so they still land in `recommender-logs-*` |
+
+## Canary gate
+
+A new build first serves real traffic on **one canary pod** (1 of 3 pods, as the Service
+spreads requests over all ready pods). For 2 minutes the gate compares the canary's request
+logs with the stable pods' logs from the same minutes, then answers PROMOTE or ABORT.
+The fault switches in `app/faults.json` never break `/health` or `/ready`, so a bad build
+looks healthy to Kubernetes: only this log-based check stops it.
+
+| Check | ABORT when | Why |
+|---|---|---|
+| `error_rate` | canary 5xx share > stable's + 2 points **and** a binomial test gives p < 0.01 | Users get errors; the test avoids aborting on 1 unlucky error |
+| `latency_p95` | canary p95 of `/recommend` > max(1.5 × stable, stable + 25 ms) | Users wait; relative to stable, so it works for any baseline |
+| `ks_test` | Kolmogorov-Smirnov: whole latency distribution shifted up (p < 0.01, median > 1.2×) | Catches a shift the p95 alone misses |
+| `isolation_forest` | ≥ 50% of the canary's 15 s windows (error rate, p50, p95) are anomalies vs the last hour of stable windows | Learns what "normal" looks like from history |
+
+ABORT if `error_rate` or `latency_p95` fails, or if `ks_test` **and** `isolation_forest` both fail.
+Every check is one-sided: a canary that is faster or has fewer errors never fails, so a
+performance fix is promoted. WAIT until 2 minutes and ≥ 50 canary requests; ABORT if that
+takes more than 5 minutes (an unobserved build is never promoted). Thresholds are env vars
+(`GATE_*`, see `aiops/canary_gate/analysis.py`).
+
+| Piece | Where |
+|---|---|
+| Decision rules (pure functions) | `aiops/canary_gate/analysis.py` |
+| HTTP service, Elasticsearch queries | `aiops/canary_gate/main.py` (`POST /evaluate`, NodePort 30081) |
+| Shared helpers (ES client, JSON log) | `aiops/common/` |
+| Tests (12, run in the image's `test` stage) | `aiops/tests/test_canary_gate.py` |
+| Background traffic (~5 visits/s) | `loadtest/traffic_gen/` |
+| Manifests | `k8s/platform/` |
+
+Each final verdict is stored in the `aiops-events` index and shown in the **AIOps decisions**
+panel of the Kibana dashboard; Jenkins archives it as `canary-verdict.json`.
+
+```bash
+cd ansible
+ansible-playbook -i inventory.ini platform.yml                                   # gate + traffic-gen (local images)
+ansible-playbook -i inventory.ini deploy.yml -e image_tag=local-2 -e deploy_track=canary
+ansible-playbook -i inventory.ini canary-verdict.yml -e image_tag=local-2        # PROMOTE (exit 0) / ABORT (exit 2)
+ansible-playbook -i inventory.ini deploy.yml -e image_tag=local-2                # promote
+```
+
+Verified (local images, before the first pipeline run):
+
+| Check | Result |
+|---|---|
+| Faster build (`local-1`) vs `build-3` | **PROMOTE** after 129 s: p95 5.0 ms vs 157.8 ms, 0 errors; all 4 checks passed (109 canary / 647 stable requests) |
+| Promote `local-1` | Stable rolled to `local-1`, canary back to 0 |
+| Bad build (`local-2`, `error_rate: 0.2`) vs `local-1` | **ABORT** after 126 s: `5xx 14.1% vs 0.0% (p=2.6e-47)`; Isolation Forest also flagged 100% of windows; canary removed, playbook exit 2 |
+| Kibana | Both verdicts in the AIOps decisions panel; the canary's 27 errors in the errors panel |
+| `platform.yml` second run | 0 changes (images not rebuilt) |
+
+**Performance fix found on the dashboard.** `/recommend` took ~70 ms (p95 158 ms) in the pods
+but 3 ms on the laptop. NumPy's BLAS started one thread per host core (12) inside a pod
+limited to 0.5 CPU, so the CFS quota ran out early in each 100 ms period and the pod was
+throttled. `OPENBLAS_NUM_THREADS=1` in `app/Dockerfile`: 67.9 → 2.9 ms per recommendation
+(measured in a pod), and the background traffic now needs 2 stable pods instead of 5-6.
+
 ## Repository layout
 
 | Path | What lives there |
 |---|---|
 | `app/` | Recommender service, model, web page, tests |
-| `aiops/` | Canary gate, watcher, ChatOps bot, shared helpers |
-| `k8s/` | Kubernetes manifests |
+| `aiops/` | Canary gate (done), watcher, ChatOps bot, shared helpers |
+| `k8s/` | Kubernetes manifests (app); `k8s/platform/`: canary gate + traffic generator |
 | `ansible/` | Playbooks and roles (setup + deployment) |
-| `infra/` | ELK stack config, Kibana dashboards |
-| `loadtest/` | Locust load test |
+| `infra/` | ELK stack (Compose + Logstash pipeline), index template, Filebeat manifests, Kibana dashboard |
+| `loadtest/` | `traffic_gen/` (always-on background users); Locust load test later |
 | `Jenkinsfile` | CI/CD pipeline |
 
 ## Progress
@@ -379,9 +519,9 @@ if it changes, update the webhook's Payload URL.
 - [x] Step 3: Tests, Docker, Compose
 - [x] Step 4: Kubernetes manifests
 - [x] Step 5: Ansible roles + Vault
-- [ ] Step 6: Jenkins pipeline + webhook
-- [ ] Step 7: ELK + Kibana
-- [ ] Step 8: Canary gate
+- [x] Step 6: Jenkins pipeline + webhook
+- [x] Step 7: ELK + Kibana
+- [x] Step 8: Canary gate
 - [ ] Step 9: Watcher (rollback vs scale)
 - [ ] Step 10: Load test vs bad deploy
 - [ ] Step 11: ChatOps bot

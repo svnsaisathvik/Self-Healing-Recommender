@@ -1,0 +1,30 @@
+{
+  "index_patterns": ["aiops-events*"],
+  "priority": 200,
+  "_meta": { "description": "Decisions of the AIOps services (canary gate verdicts, watcher actions) for the Kibana timeline" },
+  "template": {
+    "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
+    "mappings": {
+      "dynamic_templates": [
+        { "strings_as_keyword": { "match_mapping_type": "string", "mapping": { "type": "keyword", "ignore_above": 1024 } } }
+      ],
+      "properties": {
+        "@timestamp":     { "type": "date" },
+        "component":      { "type": "keyword" },
+        "action":         { "type": "keyword" },
+        "decision":       { "type": "keyword" },
+        "version":        { "type": "keyword" },
+        "commit":         { "type": "keyword" },
+        "stable_version": { "type": "keyword" },
+        "reason":         { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 1024 } } },
+        "failed_checks":  { "type": "keyword" },
+        "canary": { "properties": {
+          "requests": { "type": "integer" }, "errors": { "type": "integer" }, "error_rate": { "type": "float" },
+          "p50_ms": { "type": "float" }, "p95_ms": { "type": "float" } } },
+        "stable": { "properties": {
+          "requests": { "type": "integer" }, "errors": { "type": "integer" }, "error_rate": { "type": "float" },
+          "p50_ms": { "type": "float" }, "p95_ms": { "type": "float" } } }
+      }
+    }
+  }
+}

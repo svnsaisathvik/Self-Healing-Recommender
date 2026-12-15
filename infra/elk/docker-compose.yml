@@ -1,0 +1,95 @@
+# ELK stack for the recommender's logs: Elasticsearch, Logstash and Kibana in
+# Docker on the laptop. Filebeat runs inside minikube (infra/filebeat/) and
+# sends pod logs to Logstash on port 5044.
+#
+# Ansible starts this (role "elk", part of setup.yml). By hand:
+#   ELK_CLUSTER_IP=192.168.49.1 docker compose -p recommender-elk -f infra/elk/docker-compose.yml up -d --wait
+#
+# Ports (lab setup: security is off, so nothing is published to the LAN):
+#   127.0.0.1:9200       Elasticsearch, for this laptop
+#   127.0.0.1:5601       Kibana, http://localhost:5601
+#   ELK_CLUSTER_IP:5044  Logstash beats input, for Filebeat in minikube
+#   ELK_CLUSTER_IP:9200  Elasticsearch, for the AIOps services in minikube
+# ELK_CLUSTER_IP is the laptop's address on the minikube Docker network
+# (host.minikube.internal inside the cluster), usually 192.168.49.1.
+
+name: recommender-elk
+
+# All three images use the same Elastic version; change them together.
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.7
+    container_name: recommender-elasticsearch
+    environment:
+      cluster.name: recommender-logs
+      node.name: es01
+      discovery.type: single-node        # one node: no cluster formation, no replicas
+      xpack.security.enabled: "false"    # lab setup: ports are bound to local addresses only
+      xpack.ml.enabled: "false"          # not used; saves memory
+      ingest.geoip.downloader.enabled: "false"
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+    mem_limit: 2g
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    ports:
+      - "127.0.0.1:9200:9200"
+      - "${ELK_CLUSTER_IP:?set ELK_CLUSTER_IP to the minikube network gateway}:9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:9.5.7
+    container_name: recommender-logstash
+    environment:
+      LS_JAVA_OPTS: "-Xms512m -Xmx512m"
+      PIPELINE_WORKERS: "2"
+      CONFIG_RELOAD_AUTOMATIC: "true"    # pipeline edits apply without a restart
+      LOG_LEVEL: warn
+    mem_limit: 1g
+    volumes:
+      - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
+    ports:
+      - "${ELK_CLUSTER_IP}:5044:5044"
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9600/_node/pipelines/main > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+    restart: unless-stopped
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:9.5.7
+    container_name: recommender-kibana
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      SERVER_NAME: recommender-kibana
+      TELEMETRY_OPTIN: "false"
+      TELEMETRY_BANNER: "false"                              # no "help us improve" banner
+      XPACK_SECURITY_SHOWINSECURECLUSTERWARNING: "false"     # security is off on purpose (see top)
+      NODE_OPTIONS: "--max-old-space-size=1024"
+    mem_limit: 1536m
+    ports:
+      - "127.0.0.1:5601:5601"
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  es-data:
+    name: recommender-es-data

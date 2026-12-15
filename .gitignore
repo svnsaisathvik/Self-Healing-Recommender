@@ -20,3 +20,6 @@ kubeconfig*
 .idea/
 .DS_Store
 Thumbs.db
+
+# Canary gate verdict written by ansible/canary-verdict.yml (archived by Jenkins)
+canary-verdict.json

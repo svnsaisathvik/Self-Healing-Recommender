@@ -1,0 +1,30 @@
+# Filebeat: reads the recommender namespace's container logs on the minikube
+# node and sends them to Logstash on the laptop (host.minikube.internal).
+filebeat.inputs:
+  - type: filestream
+    id: recommender-namespace
+    paths:
+      - /var/log/containers/*_recommender_*.log   # <pod>_<namespace>_<container>-<id>.log
+    prospector.scanner.symlinks: true             # those files are symlinks into /var/log/pods
+    # Track files by inode. The default (fingerprint) skips files under 1 KB,
+    # which would hold back a new canary pod's first log lines.
+    prospector.scanner.fingerprint.enabled: false
+    file_identity.native: ~
+    parsers:
+      - container: ~                              # unwrap the containerd (CRI) line format
+
+processors:
+  - add_kubernetes_metadata:                      # pod, labels (app, track), deployment, node
+      host: ${NODE_NAME}
+      matchers:
+        - logs_path:
+            logs_path: /var/log/containers/
+  - drop_fields:
+      fields: ["kubernetes.node.labels", "kubernetes.namespace_labels", "kubernetes.labels.pod-template-hash"]
+      ignore_missing: true
+
+output.logstash:
+  hosts: ["${LOGSTASH_HOST}"]
+
+logging.level: warning
+logging.metrics.enabled: false
