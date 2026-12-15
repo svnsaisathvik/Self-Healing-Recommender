@@ -23,6 +23,10 @@ RUN python -m pytest
 # -------------------------------------------------------------- runtime stage
 FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+# One maths thread per process. NumPy's BLAS otherwise starts a thread per host
+# core; under the pod's 0.5-CPU limit they exhaust the CFS quota and the pod is
+# throttled for the rest of each 100 ms period: 68 ms per /recommend instead of 3 ms.
+ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 WORKDIR /app
 
 COPY requirements.txt .

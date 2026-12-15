@@ -3,11 +3,31 @@
 // Runs on every push to GitHub (webhook -> ngrok -> Jenkins; job setting
 // "GitHub hook trigger for GITScm polling"):
 //
-//   Checkout -> Test -> Build image -> Ansible tools -> Push & deploy
+//   Checkout -> Test -> Build image -> Ansible tools -> Platform services
+//   -> Deploy canary -> Canary analysis -> Promote
+//
+// A new build first runs on ONE canary pod beside the stable pods. The canary
+// gate compares its logs with stable's for 2 minutes (error rate, p95 latency,
+// KS test, Isolation Forest) and answers PROMOTE or ABORT. PROMOTE rolls the
+// build out to every pod; ABORT removes the canary and fails the build, so
+// users stay on the previous version.
 //
 // Jenkins holds only the Vault deployer AppRole (credentials vault-role-id and
 // vault-secret-id). The Docker Hub token stays in Vault: Ansible reads it,
 // pushes the image, and logs out again.
+
+// Runs one Ansible playbook from ansible/ with the Vault AppRole in its environment.
+def playbook(String args) {
+    withCredentials([
+        string(credentialsId: 'vault-role-id',   variable: 'VAULT_ROLE_ID'),
+        string(credentialsId: 'vault-secret-id', variable: 'VAULT_SECRET_ID'),
+    ]) {
+        dir('ansible') {
+            sh "\"\$ANSIBLE_VENV/bin/ansible-playbook\" -i inventory.ini ${args}"
+        }
+    }
+}
+
 pipeline {
     agent any
 
@@ -17,7 +37,7 @@ pipeline {
 
     options {
         timestamps()
-        disableConcurrentBuilds()                       // one deploy at a time
+        disableConcurrentBuilds()                       // one release at a time
         buildDiscarder(logRotator(numToKeepStr: '20'))
         timeout(time: 30, unit: 'MINUTES')
     }
@@ -33,6 +53,7 @@ pipeline {
         stage('Checkout') {
             steps {
                 checkout scm
+                sh 'rm -f canary-verdict.json'          // never archive a previous build's verdict
                 script {
                     env.SHORT_COMMIT = env.GIT_COMMIT.substring(0, 7)
                 }
@@ -68,30 +89,43 @@ pipeline {
             }
         }
 
-        stage('Push & deploy') {
-            // Ansible: Docker Hub token from Vault -> push -> rolling update on
-            // minikube -> waits until /version reports this build.
+        stage('Platform services') {
+            // Canary gate + traffic generator. Each image is rebuilt (and the gate's
+            // tests re-run) only when its source folder changed since the last push.
             steps {
-                withCredentials([
-                    string(credentialsId: 'vault-role-id',   variable: 'VAULT_ROLE_ID'),
-                    string(credentialsId: 'vault-secret-id', variable: 'VAULT_SECRET_ID'),
-                ]) {
-                    dir('ansible') {
-                        sh '''
-                            "$ANSIBLE_VENV/bin/ansible-playbook" -i inventory.ini deploy.yml \
-                                -e image_tag="$IMAGE_TAG" -e image_source=dockerhub
-                        '''
-                    }
-                }
+                playbook 'platform.yml -e image_source=dockerhub'
+            }
+        }
+
+        stage('Deploy canary') {
+            // Push build-N, run it on one canary pod beside the unchanged stable pods.
+            steps {
+                playbook 'deploy.yml -e image_tag="$IMAGE_TAG" -e image_source=dockerhub -e deploy_track=canary'
+            }
+        }
+
+        stage('Canary analysis') {
+            // Waits (at least 2 minutes) for the gate's verdict. ABORT removes the
+            // canary and fails the build with the gate's reason.
+            steps {
+                playbook 'canary-verdict.yml -e image_tag="$IMAGE_TAG"'
+            }
+        }
+
+        stage('Promote') {
+            // Rolling update of every stable pod to build-N; the canary goes back to 0.
+            steps {
+                playbook 'deploy.yml -e image_tag="$IMAGE_TAG" -e image_source=dockerhub -e deploy_track=stable'
             }
         }
     }
 
     post {
         success {
-            echo "Deployed ${IMAGE_TAG} (commit ${env.SHORT_COMMIT})"
+            echo "Released ${IMAGE_TAG} (commit ${env.SHORT_COMMIT}) after the canary gate said PROMOTE"
         }
         always {
+            archiveArtifacts artifacts: 'canary-verdict.json', allowEmptyArchive: true
             // Remove this run's test image and older Jenkins-built images; the
             // cluster pulls any version it needs from Docker Hub.
             sh '''
