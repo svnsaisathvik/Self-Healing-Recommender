@@ -1,0 +1,77 @@
+# Deploys one build of the recommender to minikube:
+#   get the image into the cluster -> apply k8s/ with that image tag
+#   -> wait for the zero-downtime rollout -> check the new version answers.
+
+- name: Check deploy settings
+  ansible.builtin.assert:
+    that:
+      - image_source in ['local', 'dockerhub']
+      - image_tag | length > 0
+    fail_msg: "image_source must be 'local' or 'dockerhub' and image_tag must be set"
+    quiet: true
+
+- name: Get the image into the cluster ({{ image_source }})
+  ansible.builtin.include_tasks: "image_{{ image_source }}.yml"
+
+- name: Apply the manifests with this image
+  block:
+    - name: Create a temporary overlay folder
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: -recommender-deploy
+      register: recommender_overlay_dir
+
+    - name: Write the overlay that sets the image and tag
+      ansible.builtin.template:
+        src: kustomization.yaml.j2
+        dest: "{{ recommender_overlay_dir.path }}/kustomization.yaml"
+        mode: "0644"
+
+    - name: Apply namespace, deployments, service and HPA
+      kubernetes.core.k8s:
+        state: present
+        apply: true
+        definition: "{{ lookup('kubernetes.core.kustomize', dir=recommender_overlay_dir.path) }}"
+  always:
+    - name: Remove the temporary overlay folder
+      ansible.builtin.file:
+        path: "{{ recommender_overlay_dir.path }}"
+        state: absent
+      when: recommender_overlay_dir.path is defined
+
+- name: Wait for the stable rollout (new pods ready before old ones stop)
+  ansible.builtin.command: >-
+    kubectl -n {{ k8s_namespace }} rollout status deployment/recommender-stable
+    --timeout={{ rollout_timeout }}
+  changed_when: false
+
+- name: Smoke test through the Service
+  when: smoke_test | bool
+  block:
+    # Asks Kubernetes rather than the minikube CLI, so it also works for the
+    # jenkins user, which has a kubeconfig but no minikube profile.
+    - name: Find the node address
+      kubernetes.core.k8s_info:
+        kind: Node
+      register: recommender_nodes
+
+    - name: Keep the node's internal IP
+      ansible.builtin.set_fact:
+        recommender_node_ip: >-
+          {{ (recommender_nodes.resources[0].status.addresses
+              | selectattr('type', 'equalto', 'InternalIP') | first).address }}
+
+    - name: Wait until the Service answers with version {{ expected_version }}
+      ansible.builtin.uri:
+        url: "http://{{ recommender_node_ip }}:{{ app_node_port }}/version"
+        return_content: true
+      register: recommender_version
+      until: recommender_version.status == 200 and recommender_version.json.version == expected_version
+      retries: 15
+      delay: 2
+
+    - name: Show what is live
+      ansible.builtin.debug:
+        msg: >-
+          Live: {{ recommender_version.json.version }} (commit {{ recommender_version.json.commit }})
+          at http://{{ recommender_node_ip }}:{{ app_node_port }}

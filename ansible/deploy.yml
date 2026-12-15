@@ -1,0 +1,10 @@
+# Deploys one build of the recommender to minikube (Jenkins runs this in Step 6).
+#
+#   cd ansible
+#   ansible-playbook -i inventory.ini deploy.yml -e image_tag=build-2
+#   ansible-playbook -i inventory.ini deploy.yml -e image_tag=build-2 -e image_source=dockerhub
+- name: Deploy the recommender
+  hosts: control
+  gather_facts: false
+  roles:
+    - recommender

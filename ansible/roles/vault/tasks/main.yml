@@ -1,0 +1,262 @@
+# Runs HashiCorp Vault in Docker and prepares it for the project:
+#   container -> init (first run) -> unseal -> KV v2 engine -> audit log
+#   -> read-only "deployer" policy -> AppRole login for deploys / Jenkins
+#   -> check the AppRole can read but not write.
+# Talks to Vault's HTTP API with the uri module, so setup needs no extra tools.
+
+- name: Create the local folder for Vault keys (outside the repository)
+  ansible.builtin.file:
+    path: "{{ vault_state_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Run the Vault server container
+  community.docker.docker_container:
+    name: "{{ vault_container_name }}"
+    image: "{{ vault_image }}"
+    command: server
+    state: started
+    restart_policy: unless-stopped
+    published_ports:
+      - "127.0.0.1:{{ vault_port }}:8200"
+    env:
+      VAULT_LOCAL_CONFIG: "{{ vault_server_config | to_json }}"
+    volumes:
+      - "{{ vault_data_volume }}:/vault/file"
+      - "{{ vault_logs_volume }}:/vault/logs"
+
+- name: Wait for the Vault API
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/health?uninitcode=200&sealedcode=200&standbyok=true"
+  register: vault_health
+  until: vault_health.status == 200
+  retries: 30
+  delay: 2
+
+# ------------------------------------------------------------ init and unseal
+- name: Read whether Vault is initialised
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/init"
+  register: vault_init_status
+
+- name: Check the saved keys exist
+  ansible.builtin.stat:
+    path: "{{ vault_init_file }}"
+  register: vault_init_file_stat
+
+- name: Stop if Vault is initialised but its keys are lost
+  ansible.builtin.assert:
+    that: not vault_init_status.json.initialized or vault_init_file_stat.stat.exists
+    fail_msg: >-
+      Vault is initialised but {{ vault_init_file }} is missing, so it cannot be
+      unsealed. To start over (this deletes every stored secret):
+      docker rm -f {{ vault_container_name }} && docker volume rm {{ vault_data_volume }}
+    quiet: true
+
+- name: Initialise Vault (first run only)
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/init"
+    method: PUT
+    body_format: json
+    body:
+      secret_shares: 1          # one unseal key: lab simplification
+      secret_threshold: 1
+  register: vault_init
+  when: not vault_init_status.json.initialized
+  changed_when: true
+  no_log: "{{ vault_no_log }}"
+
+- name: Save the unseal key and root token (first run only)
+  ansible.builtin.copy:
+    content: "{{ vault_init.json | to_nice_json }}"
+    dest: "{{ vault_init_file }}"
+    mode: "0600"
+  when: not vault_init_status.json.initialized
+  no_log: "{{ vault_no_log }}"
+
+- name: Load the unseal key and root token
+  ansible.builtin.set_fact:
+    vault_unseal_key: "{{ (lookup('file', vault_init_file) | from_json).keys_base64[0] }}"
+    vault_root_token: "{{ (lookup('file', vault_init_file) | from_json).root_token }}"
+  no_log: "{{ vault_no_log }}"
+
+- name: Read seal status
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/seal-status"
+  register: vault_seal
+
+- name: Unseal Vault
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/unseal"
+    method: PUT
+    body_format: json
+    body:
+      key: "{{ vault_unseal_key }}"
+  when: vault_seal.json.sealed
+  changed_when: true
+  no_log: "{{ vault_no_log }}"
+
+# ------------------------------------------------------------- configuration
+- name: List secret engines
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/mounts"
+    headers: { X-Vault-Token: "{{ vault_root_token }}" }
+  register: vault_mounts
+  no_log: "{{ vault_no_log }}"
+
+- name: Enable the KV v2 secret engine at {{ vault_kv_mount }}/
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/mounts/{{ vault_kv_mount }}"
+    method: POST
+    headers: { X-Vault-Token: "{{ vault_root_token }}" }
+    body_format: json
+    body: { type: kv, options: { version: "2" } }
+    status_code: 204
+  when: (vault_kv_mount ~ '/') not in vault_mounts.json.data
+  changed_when: true
+  no_log: "{{ vault_no_log }}"
+
+- name: List audit devices
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/audit"
+    headers: { X-Vault-Token: "{{ vault_root_token }}" }
+  register: vault_audit
+  no_log: "{{ vault_no_log }}"
+
+- name: Enable the audit log (every request, secrets hashed)
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/audit/file"
+    method: PUT
+    headers: { X-Vault-Token: "{{ vault_root_token }}" }
+    body_format: json
+    body: { type: file, options: { file_path: "{{ vault_audit_log }}" } }
+    status_code: 204
+  when: "'file/' not in vault_audit.json.data"
+  changed_when: true
+  no_log: "{{ vault_no_log }}"
+
+- name: Read the current deployer policy
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/policies/acl/{{ vault_deployer_role }}"
+    headers: { X-Vault-Token: "{{ vault_root_token }}" }
+    status_code: [200, 404]
+  register: vault_policy_current
+  no_log: "{{ vault_no_log }}"
+
+- name: Write the read-only deployer policy
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/policies/acl/{{ vault_deployer_role }}"
+    method: PUT
+    headers: { X-Vault-Token: "{{ vault_root_token }}" }
+    body_format: json
+    body: { policy: "{{ lookup('template', 'deployer-policy.hcl.j2') }}" }
+    status_code: 204
+  when: >-
+    vault_policy_current.status == 404 or
+    vault_policy_current.json.data.policy | trim != lookup('template', 'deployer-policy.hcl.j2') | trim
+  changed_when: true
+  no_log: "{{ vault_no_log }}"
+
+- name: List auth methods
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/auth"
+    headers: { X-Vault-Token: "{{ vault_root_token }}" }
+  register: vault_auth
+  no_log: "{{ vault_no_log }}"
+
+- name: Enable AppRole login
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/sys/auth/approle"
+    method: POST
+    headers: { X-Vault-Token: "{{ vault_root_token }}" }
+    body_format: json
+    body: { type: approle }
+    status_code: 204
+  when: "'approle/' not in vault_auth.json.data"
+  changed_when: true
+  no_log: "{{ vault_no_log }}"
+
+- name: Create or update the deployer AppRole
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/auth/approle/role/{{ vault_deployer_role }}"
+    method: POST
+    headers: { X-Vault-Token: "{{ vault_root_token }}" }
+    body_format: json
+    body:
+      token_policies: ["{{ vault_deployer_role }}"]
+      token_ttl: "{{ vault_deployer_token_ttl }}"
+      token_max_ttl: "{{ vault_deployer_token_max_ttl }}"
+      secret_id_ttl: "0"
+    status_code: 204
+  changed_when: false        # same settings every run
+  no_log: "{{ vault_no_log }}"
+
+- name: Check for saved AppRole credentials
+  ansible.builtin.stat:
+    path: "{{ vault_approle_file }}"
+  register: vault_approle_stat
+
+- name: Create AppRole credentials (first run only)
+  when: not vault_approle_stat.stat.exists
+  block:
+    - name: Read the AppRole role_id
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/auth/approle/role/{{ vault_deployer_role }}/role-id"
+        headers: { X-Vault-Token: "{{ vault_root_token }}" }
+      register: vault_role_id
+      no_log: "{{ vault_no_log }}"
+
+    - name: Generate an AppRole secret_id
+      ansible.builtin.uri:
+        url: "{{ vault_addr }}/v1/auth/approle/role/{{ vault_deployer_role }}/secret-id"
+        method: POST
+        headers: { X-Vault-Token: "{{ vault_root_token }}" }
+      register: vault_secret_id
+      changed_when: true
+      no_log: "{{ vault_no_log }}"
+
+    - name: Save the AppRole credentials
+      ansible.builtin.copy:
+        content: >-
+          {{ {'role_id': vault_role_id.json.data.role_id,
+              'secret_id': vault_secret_id.json.data.secret_id} | to_nice_json }}
+        dest: "{{ vault_approle_file }}"
+        mode: "0600"
+      no_log: "{{ vault_no_log }}"
+
+# ------------------------------------------------------ least-privilege check
+- name: Log in with the deployer AppRole
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/auth/approle/login"
+    method: POST
+    body_format: json
+    body: "{{ lookup('file', vault_approle_file) | from_json }}"
+  register: vault_deployer_login
+  no_log: "{{ vault_no_log }}"
+
+- name: Deployer can list the project's secrets
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/{{ vault_kv_mount }}/metadata/{{ vault_secret_prefix }}?list=true"
+    headers: { X-Vault-Token: "{{ vault_deployer_login.json.auth.client_token }}" }
+    status_code: [200, 404]   # 404: no secrets stored yet
+  register: vault_deployer_list
+  no_log: "{{ vault_no_log }}"
+
+- name: Deployer cannot write secrets (expects 403)
+  ansible.builtin.uri:
+    url: "{{ vault_addr }}/v1/{{ vault_kv_mount }}/data/{{ vault_secret_prefix }}/write-probe"
+    method: POST
+    headers: { X-Vault-Token: "{{ vault_deployer_login.json.auth.client_token }}" }
+    body_format: json
+    body: { data: { probe: "x" } }
+    status_code: 403
+  no_log: "{{ vault_no_log }}"
+
+- name: Show Vault summary
+  ansible.builtin.debug:
+    msg:
+      - "Vault UI: {{ vault_addr }}/ui (sign in with the root token in {{ vault_init_file }})"
+      - "Deployer AppRole credentials: {{ vault_approle_file }}"
+      - >-
+        Secrets stored under {{ vault_kv_mount }}/{{ vault_secret_prefix }}/:
+        {{ (vault_deployer_list.json.data | default({})).get('keys', []) | join(', ') or 'none yet (run vault-secrets.yml)' }}

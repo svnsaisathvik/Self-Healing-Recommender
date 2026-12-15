@@ -1,0 +1,36 @@
+# Makes sure the local Kubernetes cluster is running and has the add-ons we use.
+- name: Read minikube status
+  ansible.builtin.command: minikube status --output json
+  register: minikube_status
+  changed_when: false
+  failed_when: false        # non-zero exit when stopped or not created yet
+
+- name: Decide whether minikube needs starting
+  ansible.builtin.set_fact:
+    minikube_running: >-
+      {{ (minikube_status.stdout | default('{}', true) | from_json).Host | default('') == 'Running'
+         and (minikube_status.stdout | default('{}', true) | from_json).APIServer | default('') == 'Running' }}
+
+- name: Start minikube
+  ansible.builtin.command: >-
+    minikube start --driver={{ minikube_driver }}
+    --cpus={{ minikube_cpus }} --memory={{ minikube_memory_mb }}
+  when: not minikube_running | bool
+  changed_when: true
+
+- name: Read add-on status
+  ansible.builtin.command: minikube addons list --output json
+  register: minikube_addon_list
+  changed_when: false
+
+- name: Enable add-ons
+  ansible.builtin.command: "minikube addons enable {{ item }}"
+  loop: "{{ minikube_addons }}"
+  when: (minikube_addon_list.stdout | from_json)[item].Status != 'enabled'
+  changed_when: true
+
+- name: Check kubectl talks to the minikube cluster
+  ansible.builtin.command: kubectl config current-context
+  register: minikube_context
+  changed_when: false
+  failed_when: minikube_context.stdout != 'minikube'

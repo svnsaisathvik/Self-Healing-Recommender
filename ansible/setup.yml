@@ -1,0 +1,11 @@
+# One-time (and safe to re-run) setup of this laptop:
+#   tools present -> minikube running with metrics-server -> Vault ready.
+#
+#   cd ansible && ansible-playbook -i inventory.ini setup.yml
+- name: Set up the local platform
+  hosts: control
+  gather_facts: false
+  roles:
+    - prerequisites
+    - minikube
+    - vault

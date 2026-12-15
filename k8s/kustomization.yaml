@@ -1,0 +1,17 @@
+# Lists the manifests so they can be applied as one unit:
+#   kubectl apply -k k8s/
+#
+# The image tag below is only the default. Ansible (roles/recommender) wraps
+# this folder in a small overlay that sets the real image and tag, so a deploy
+# never briefly reverts to build-1 the way re-applying the raw files would.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - 00-namespace.yaml
+  - 10-deployment-stable.yaml
+  - 11-deployment-canary.yaml
+  - 20-service.yaml
+  - 30-hpa.yaml
+images:
+  - name: recommender
+    newTag: build-1

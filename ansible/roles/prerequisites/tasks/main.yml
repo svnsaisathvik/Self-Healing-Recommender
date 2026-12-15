@@ -1,0 +1,34 @@
+# Fails early, with a clear message, if a tool the other roles need is missing.
+- name: Check command-line tools
+  ansible.builtin.command: "{{ item.check }}"
+  loop: "{{ prerequisites_commands }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: prerequisites_tools
+  changed_when: false
+  failed_when: false
+
+- name: Stop if a tool is missing or not working
+  ansible.builtin.assert:
+    that: item.rc == 0
+    fail_msg: "'{{ item.item.name }}' is missing or not working: {{ item.stderr | default('') | trim }}"
+    quiet: true
+  loop: "{{ prerequisites_tools.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Check Python libraries used by the collections
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "-c", "import {{ prerequisites_python_modules | join(', ') }}"]
+  register: prerequisites_python
+  changed_when: false
+  failed_when: false
+
+- name: Stop if a Python library is missing
+  ansible.builtin.assert:
+    that: prerequisites_python.rc == 0
+    fail_msg: >-
+      Missing Python libraries for {{ ansible_playbook_python }}:
+      {{ prerequisites_python.stderr_lines | last | default('') }}.
+      Run: pip install -r ansible/requirements.txt
+    quiet: true

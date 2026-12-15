@@ -1,0 +1,29 @@
+# image_source=local: the image was built on this laptop; copy it into minikube.
+# Tags are unique per build (build-N), so an image already in minikube is reused.
+
+- name: Check the image exists on this machine
+  community.docker.docker_image_info:
+    name: "{{ image_name }}:{{ image_tag }}"
+  register: recommender_local_image
+
+- name: Stop if the image has not been built
+  ansible.builtin.assert:
+    that: recommender_local_image.images | length > 0
+    fail_msg: >-
+      Image {{ image_name }}:{{ image_tag }} not found. Build it first:
+      docker build -t {{ image_name }}:{{ image_tag }} --build-arg APP_VERSION={{ image_tag }} app/
+    quiet: true
+
+- name: List images already inside minikube
+  ansible.builtin.command: minikube image ls
+  register: recommender_minikube_images
+  changed_when: false
+
+- name: Load the image into minikube
+  ansible.builtin.command: "minikube image load {{ image_name }}:{{ image_tag }}"
+  when: ('docker.io/library/' ~ image_name ~ ':' ~ image_tag) not in recommender_minikube_images.stdout_lines
+  changed_when: true
+
+- name: Use the local image name in the cluster
+  ansible.builtin.set_fact:
+    recommender_image_repo: "{{ image_name }}"

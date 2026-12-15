@@ -1,0 +1,44 @@
+# image_source=dockerhub: push the image with the Docker Hub token from Vault.
+# Ansible logs in to Vault with the read-only deployer AppRole. Its credentials
+# come from VAULT_ROLE_ID / VAULT_SECRET_ID (Jenkins) or the file saved by setup.
+
+- name: Load AppRole credentials
+  ansible.builtin.set_fact:
+    recommender_vault_role_id: >-
+      {{ lookup('env', 'VAULT_ROLE_ID') or (lookup('file', vault_approle_file) | from_json).role_id }}
+    recommender_vault_secret_id: >-
+      {{ lookup('env', 'VAULT_SECRET_ID') or (lookup('file', vault_approle_file) | from_json).secret_id }}
+  no_log: "{{ vault_no_log }}"
+
+- name: Read the Docker Hub credentials from Vault
+  ansible.builtin.set_fact:
+    recommender_dockerhub: >-
+      {{ lookup('community.hashi_vault.vault_kv2_get', vault_secret_prefix ~ '/dockerhub',
+                engine_mount_point=vault_kv_mount, url=vault_addr, auth_method='approle',
+                role_id=recommender_vault_role_id | trim,
+                secret_id=recommender_vault_secret_id | trim).secret }}
+  no_log: "{{ vault_no_log }}"
+
+- name: Use the Docker Hub repository name in the cluster
+  ansible.builtin.set_fact:
+    recommender_image_repo: "{{ recommender_dockerhub.username }}/{{ image_name }}"
+
+- name: Push to Docker Hub
+  block:
+    - name: Log in to Docker Hub
+      community.docker.docker_login:
+        username: "{{ recommender_dockerhub.username }}"
+        password: "{{ recommender_dockerhub.token }}"
+      no_log: "{{ vault_no_log }}"
+
+    - name: Tag and push {{ recommender_image_repo }}:{{ image_tag }}
+      community.docker.docker_image:
+        name: "{{ image_name }}:{{ image_tag }}"
+        repository: "{{ recommender_image_repo }}:{{ image_tag }}"
+        source: local
+        push: true
+  always:
+    - name: Log out of Docker Hub (do not leave the token on disk)
+      community.docker.docker_login:
+        username: "{{ recommender_dockerhub.username }}"
+        state: absent

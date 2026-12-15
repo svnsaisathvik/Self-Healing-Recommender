@@ -1,0 +1,8 @@
+# One-time: prepare the jenkins system user for the pipeline (needs sudo).
+#   cd ansible && ansible-playbook -i inventory.ini jenkins-host.yml -K
+# Re-run if minikube is deleted and recreated (its certificates change).
+- name: Prepare the Jenkins host
+  hosts: control
+  gather_facts: false
+  roles:
+    - jenkins_host

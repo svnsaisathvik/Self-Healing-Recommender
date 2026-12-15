@@ -1,0 +1,9 @@
+jenkins_user: jenkins
+jenkins_home: /var/lib/jenkins
+jenkins_service: jenkins
+
+# kubectl for the jenkins user, matching the cluster version. The snap kubectl
+# cannot run for users whose home is outside /home, so a plain binary goes
+# into /usr/local/bin. Leave empty to use the version the cluster reports.
+jenkins_kubectl_version: ""
+jenkins_kubectl_arch: amd64

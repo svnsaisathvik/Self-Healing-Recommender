@@ -1,0 +1,8 @@
+# Command-line tools the other roles call.
+prerequisites_commands:
+  - { name: docker,   check: "docker version" }       # also fails if the daemon is down
+  - { name: kubectl,  check: "kubectl version --client" }
+  - { name: minikube, check: "minikube version --short" }
+
+# Python libraries the collections need, imported by the Python running Ansible.
+prerequisites_python_modules: [kubernetes, hvac, docker]

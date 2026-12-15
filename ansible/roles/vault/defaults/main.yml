@@ -1,0 +1,26 @@
+vault_image: hashicorp/vault:1.20
+vault_container_name: vault
+vault_port: 8200
+
+# Server config passed to the container (written to /vault/config/local.json by
+# the image's entrypoint). File storage on a Docker volume survives restarts.
+# TLS is off because the port is published on 127.0.0.1 only (lab setup).
+vault_server_config:
+  storage:
+    file:
+      path: /vault/file
+  listener:
+    - tcp:
+        address: "0.0.0.0:8200"
+        tls_disable: true
+  disable_mlock: true
+  ui: true
+  api_addr: "http://127.0.0.1:8200"
+
+vault_data_volume: recommender-vault-data
+vault_logs_volume: recommender-vault-logs
+vault_audit_log: /vault/logs/audit.log
+
+# Tokens issued to the deployer AppRole are short-lived.
+vault_deployer_token_ttl: 30m
+vault_deployer_token_max_ttl: 1h

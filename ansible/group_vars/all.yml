@@ -1,0 +1,24 @@
+# Settings shared by every role. Role-specific defaults live in roles/*/defaults.
+
+# Use the Python that runs ansible-playbook (the venv with kubernetes, hvac, docker).
+ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+project_root: "{{ playbook_dir | dirname }}"
+k8s_manifest_dir: "{{ project_root }}/k8s"
+k8s_namespace: recommender
+app_node_port: 30080
+
+# Vault: runs in Docker on this laptop, reachable only from 127.0.0.1.
+vault_addr: "http://127.0.0.1:8200"
+vault_kv_mount: secret                 # KV version 2 engine
+vault_secret_prefix: recommender       # secrets live under secret/recommender/*
+vault_deployer_role: deployer          # AppRole + policy used by deploys (and Jenkins later)
+
+# Unseal key, root token and AppRole credentials are written here, outside the
+# repository, readable by this user only (folder 0700, files 0600).
+vault_state_dir: "{{ lookup('env', 'HOME') }}/.spe-vault"
+vault_init_file: "{{ vault_state_dir }}/init.json"
+vault_approle_file: "{{ vault_state_dir }}/{{ vault_deployer_role }}-approle.json"
+
+# Hide secret values (tokens, keys) from Ansible output. Set to false only to debug.
+vault_no_log: true

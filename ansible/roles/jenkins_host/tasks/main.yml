@@ -1,0 +1,79 @@
+# Gives the jenkins user (Jenkins runs as its own system user) what the pipeline
+# needs: Docker, a kubectl it can run, a kubeconfig for minikube, and python3-venv
+# to build its Ansible venv. Needs sudo: ansible-playbook ... -K
+
+- name: Install python3-venv (the pipeline builds its Ansible venv with it)
+  ansible.builtin.apt:
+    name: python3-venv
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  become: true
+
+- name: Read the cluster's Kubernetes version
+  ansible.builtin.command: kubectl get nodes -o jsonpath={.items[0].status.nodeInfo.kubeletVersion}
+  register: jenkins_host_cluster_version
+  changed_when: false
+  when: jenkins_kubectl_version | length == 0
+
+- name: Install kubectl {{ jenkins_kubectl_version or jenkins_host_cluster_version.stdout }} to /usr/local/bin
+  vars:
+    _version: "{{ jenkins_kubectl_version or jenkins_host_cluster_version.stdout }}"
+    _base: "https://dl.k8s.io/release/{{ _version }}/bin/linux/{{ jenkins_kubectl_arch }}"
+  ansible.builtin.get_url:
+    url: "{{ _base }}/kubectl"
+    checksum: "sha256:{{ _base }}/kubectl.sha256"
+    dest: /usr/local/bin/kubectl
+    mode: "0755"
+  become: true
+
+- name: Let the jenkins user run Docker
+  ansible.builtin.user:
+    name: "{{ jenkins_user }}"
+    groups: docker
+    append: true
+  become: true
+  notify: Restart Jenkins
+
+- name: Export a self-contained kubeconfig for minikube (certificates embedded)
+  ansible.builtin.command: kubectl config view --flatten --minify --context minikube
+  register: jenkins_host_kubeconfig
+  changed_when: false
+  no_log: true          # contains the cluster admin key
+
+- name: Create the jenkins user's .kube folder
+  ansible.builtin.file:
+    path: "{{ jenkins_home }}/.kube"
+    state: directory
+    owner: "{{ jenkins_user }}"
+    group: "{{ jenkins_user }}"
+    mode: "0700"
+  become: true
+
+- name: Install the kubeconfig for the jenkins user
+  ansible.builtin.copy:
+    content: "{{ jenkins_host_kubeconfig.stdout }}\n"
+    dest: "{{ jenkins_home }}/.kube/config"
+    owner: "{{ jenkins_user }}"
+    group: "{{ jenkins_user }}"
+    mode: "0600"
+  become: true
+  no_log: true
+
+- name: Apply a pending Jenkins restart now
+  ansible.builtin.meta: flush_handlers
+
+# Checks run as the jenkins user, the way the pipeline will.
+- name: Check the jenkins user can reach Docker, Kubernetes and Vault
+  ansible.builtin.command:
+    argv: >-
+      {{ ['runuser', '-u', jenkins_user, '--',
+          'env', 'HOME=' ~ jenkins_home, 'PATH=/usr/local/bin:/usr/bin:/bin'] + item.argv }}
+  loop:
+    - { name: docker,  argv: [docker, ps, --quiet] }
+    - { name: kubectl, argv: [kubectl, get, nodes] }
+    - { name: vault,   argv: [curl, --silent, --fail, "{{ vault_addr }}/v1/sys/health"] }
+  loop_control:
+    label: "{{ item.name }}"
+  become: true
+  changed_when: false

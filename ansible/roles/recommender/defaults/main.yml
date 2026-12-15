@@ -1,0 +1,16 @@
+# Which build to deploy. Jenkins passes these with -e (Step 6).
+image_name: recommender
+image_tag: build-1
+
+# Where minikube gets the image from:
+#   local     - image built on this laptop, loaded straight into minikube
+#   dockerhub - tagged <dockerhub user>/recommender, pushed with the Docker Hub
+#               token read from Vault, then pulled by minikube
+image_source: local
+
+rollout_timeout: 180s
+
+# After the rollout, GET /version through the Service until it reports this
+# version (images are built with APP_VERSION equal to the tag).
+smoke_test: true
+expected_version: "{{ image_tag }}"

@@ -1,0 +1,10 @@
+# Deployer (Ansible deploy, Jenkins): read-only access to this project's secrets.
+path "{{ vault_kv_mount }}/data/{{ vault_secret_prefix }}/*" {
+  capabilities = ["read"]
+}
+path "{{ vault_kv_mount }}/metadata/{{ vault_secret_prefix }}/*" {
+  capabilities = ["read", "list"]
+}
+path "{{ vault_kv_mount }}/metadata/{{ vault_secret_prefix }}" {
+  capabilities = ["list"]
+}

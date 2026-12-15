@@ -1,0 +1,7 @@
+# Python packages for the control node (install into your venv):
+#   pip install -r ansible/requirements.txt
+ansible-core>=2.17,<2.20
+kubernetes>=31.0      # kubernetes.core modules
+hvac>=2.3             # community.hashi_vault (read/write secrets)
+docker>=7.1           # community.docker (runs the Vault container)
+requests>=2.32

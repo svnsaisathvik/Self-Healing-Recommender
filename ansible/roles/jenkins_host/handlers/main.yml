@@ -1,0 +1,6 @@
+# A running Jenkins only picks up new group membership (docker) after a restart.
+- name: Restart Jenkins
+  ansible.builtin.systemd_service:
+    name: "{{ jenkins_service }}"
+    state: restarted
+  become: true

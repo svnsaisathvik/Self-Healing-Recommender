@@ -1,0 +1,7 @@
+# Only used when the cluster has to be created; an existing cluster keeps its size.
+minikube_driver: docker
+minikube_cpus: 4
+minikube_memory_mb: 4096
+
+minikube_addons:
+  - metrics-server        # CPU metrics for the HorizontalPodAutoscaler
