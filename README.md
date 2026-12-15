@@ -35,7 +35,7 @@ git push ─► GitHub ─webhook─► Jenkins ─► pytest ─► docker buil
 | Logging / monitoring | Filebeat, Logstash, Elasticsearch, Kibana |
 | Secrets | HashiCorp Vault |
 | App | Python, FastAPI, NumPy (item-kNN) |
-| AIOps | scikit-learn (Isolation Forest), SciPy (KS test), Kubernetes Python client, Groq LLM |
+| AIOps | scikit-learn (Isolation Forest), SciPy (KS test), Kubernetes REST API, Groq LLM |
 
 ## Services
 
@@ -46,7 +46,7 @@ git push ─► GitHub ─webhook─► Jenkins ─► pytest ─► docker buil
 | recommender (stable) | `recommender` | Movie web page + recommendation API | always | 2-6 (HPA) |
 | recommender (canary) | `recommender` (newer tag) | Same image, new version, judged by the gate | during a deploy | 0 or 1 |
 | canary-gate | `canary-gate` | Compares canary vs stable logs, returns PROMOTE / ABORT with a reason | when Jenkins asks | 1 |
-| watcher | `watcher` | Every 15 s checks recent logs; bad deploy -> rollback, load -> leave to HPA | always | exactly 1 |
+| watcher | `watcher` | Every 30 s checks the stable pods' logs against `policy.yaml`; bad release -> rollback, overload -> scale up, otherwise alert | always | exactly 1 |
 | chatops | `chatops` | Chat page; explains incidents from logs, deploy events and git diff (Groq LLM) | always | 1 |
 | traffic-gen | `traffic-gen` | Background users (~5 req/s) so the gate and watcher always have data | always | 1 |
 
@@ -224,7 +224,7 @@ on this machine (`inventory.ini` has only `localhost`).
 | `vault` | Runs Vault in Docker, initialises it (first run), unseals it, enables KV v2 + audit log, writes the read-only `deployer` policy, creates the `deployer` AppRole, and checks that role can read but not write |
 | `recommender` | Gets the image into the cluster (local load or Docker Hub push), applies `k8s/` with that image (`deploy_track=stable`: every stable pod, canary to 0; `deploy_track=canary`: one canary pod, stable unchanged), waits for the rollout, then checks `/version` reports the new build |
 | `elk` | Starts Elasticsearch, Logstash and Kibana (`infra/elk/`), installs the index template and 7-day retention, imports the Kibana dashboard, deploys Filebeat to minikube, then checks one request reaches Elasticsearch |
-| `platform` | Builds, tests and publishes the canary-gate and traffic-gen images when their sources change (tag `src-<hash>`), applies `k8s/platform/` |
+| `platform` | Builds, tests and publishes the canary-gate, watcher and traffic-gen images when their sources change (tag `src-<hash>`), applies `k8s/platform/`, checks the watcher's first verdict |
 | `canary_verdict` | Finds when the canary pod became ready, polls the gate until it decides; on ABORT removes the canary and fails |
 | `dockerhub` | Shared: reads the Docker Hub token from Vault with the AppRole, logs in (and out, `tasks_from: logout`) |
 | `jenkins_host` | One-time, with sudo: gives the `jenkins` user Docker access, a kubectl binary matching the cluster, a kubeconfig for minikube, and `python3-venv`; its handler restarts Jenkins only if the group membership changed |
@@ -313,7 +313,7 @@ git push ─► GitHub ─webhook─► ngrok (public URL) ─► Jenkins :8080 
 | Test | `docker build --target test`: trains the model and runs the 34 tests | Any test fails |
 | Build image | Runtime image `recommender:build-N`, with `APP_VERSION=build-N` and the commit id baked in | Build error |
 | Ansible tools | Creates (first run) or tops up the Ansible venv in `$JENKINS_HOME/venvs/ansible` | Package install error |
-| Platform services | `platform.yml`: canary gate + traffic generator; rebuilds (and tests) an image only if its source folder changed | Gate tests fail, rollout stuck |
+| Platform services | `platform.yml`: canary gate, watcher, traffic generator; rebuilds (and tests) an image only if its source folder changed | Gate or watcher tests fail (including an invalid `policy.yaml`), rollout stuck, watcher cannot read the cluster or the logs |
 | Deploy canary | `deploy.yml -e deploy_track=canary`: Docker Hub token from Vault, push, build-N on one canary pod | Push refused, canary never ready (it is then removed) |
 | Canary analysis | `canary-verdict.yml`: asks the gate every 10 s until it decides (≥ 2 min); archives `canary-verdict.json` | **ABORT**: canary removed, build red with the gate's reason |
 | Promote | `deploy.yml -e deploy_track=stable`: rolling update of the stable pods, canary to 0, smoke test | Rollout stuck, or `/version` never shows build-N |
@@ -503,13 +503,99 @@ limited to 0.5 CPU, so the CFS quota ran out early in each 100 ms period and the
 throttled. `OPENBLAS_NUM_THREADS=1` in `app/Dockerfile`: 67.9 → 2.9 ms per recommendation
 (measured in a pod), and the background traffic now needs 2 stable pods instead of 5-6.
 
+## Watcher
+
+The canary gate judges a build **before** release; the watcher protects the stable version
+**after** it, around the clock. Every 30 s it asks Elasticsearch for a summary of the stable
+pods' last minutes (counts and percentiles per endpoint, one row per 15 s window, never raw
+log lines), reads the Deployment and autoscaler from the Kubernetes API, and decides.
+
+### What counts as bad: `aiops/watcher/policy.yaml`
+
+The anomaly model learns what is *unusual*; the policy says what *matters*. Each endpoint
+has its own SLO, so a low-traffic but important path is not drowned out by a busy one:
+
+| Endpoint | SLO (not 5xx) | p95 limit | Critical |
+|---|---|---|---|
+| `/recommend` | 99.5% | 300 ms | |
+| `/feedback` | 99.9% | 300 ms | yes: a failed click is lost data |
+| `/`, `/users`, `/version` | 99.0% | 500 ms | |
+| anything else | 99.0% | 1000 ms | |
+
+| Layer | Breaks when | Why this way |
+|---|---|---|
+| `critical_rule` | A critical endpoint has any 5xx in the last minute | No sample size needed: one lost write matters even at 3 requests/min |
+| `error_budget` | Burn rate (error rate ÷ (100 − SLO)%) ≥ 14 over 1 min **and** ≥ 6 over 5 min | Google SRE multi-window burn rate: fast to fire, but a single burst does not page |
+| `latency_slo` | p95 above the limit in both windows | Same idea for slowness |
+| anomaly (Isolation Forest) | 3 of the last 4 windows unusual on the worse side vs the last hour | **Only warns.** Unusual is not the same as harmful |
+
+SLO checks need ≥ 20 requests in 5 min per endpoint; with fewer, only the critical rule
+judges. The policy is part of the watcher image and its tests load the real file: a typo
+(unknown keys are rejected) or an impossible value fails the Jenkins build.
+
+### What it does about it
+
+| Situation | Diagnosis | Decision |
+|---|---|---|
+| Nothing broken | | `OK` (or `WARN` if only the anomaly model objects) |
+| Broken, traffic ≥ 1.5× usual (or autoscaler maxed and CPU hot, no recent release) | Load | `HOLD` while the autoscaler adds pods; at its maximum `SCALE_UP` (+2, ceiling 10); at the ceiling `ALERT` |
+| Broken, stable version live < 30 min, traffic normal | Bad release | `ROLLBACK` to the previous image |
+| Broken, old version, normal traffic | Unknown | `ALERT`: no automatic fix is known to be safe |
+| No logs at all | Log pipeline down | `NO_DATA` (never acts blind) |
+| 10 min calm after a scale-up | | `SCALE_RESTORE`: autoscaler maximum back to its original value |
+
+Load is checked before release age: if traffic itself changed, rolling back good code
+would not help.
+
+**Guards.** One action, then a 5 min cooldown (its effect must reach the logs first;
+problems seen during the cooldown are `HOLD`, not blamed on the restored version). At most
+4 actions per hour, then `ALERT`. It never rolls back its own rollback (it re-uses the old
+ReplicaSet and marks it with annotations), never rolls back to the image it removed, and
+waits while a rollout is in progress. `actions.dry_run: true` (or env `WATCHER_DRY_RUN=true`)
+decides and records without changing anything. Exactly one watcher pod runs (Recreate).
+
+**Least privilege.** Its ServiceAccount may `get`/`patch` only the `recommender-stable`
+Deployment and autoscaler, and `list` ReplicaSets. Nothing else, no Secrets.
+
+| Piece | Where |
+|---|---|
+| Policy | `aiops/watcher/policy.yaml` (validated by `policy.py`) |
+| Layers + diagnosis (pure functions) | `aiops/watcher/detect.py` |
+| One aggregation query per check | `aiops/watcher/metrics.py` |
+| Kubernetes API (standard library, in-cluster token) | `aiops/watcher/kube.py` |
+| Guards, events, loop | `aiops/watcher/engine.py` |
+| HTTP: `/status`, `/history`, `/policy`, `POST /check` (NodePort 30082) | `aiops/watcher/main.py` |
+| Tests (39, in the image's `test` stage) | `aiops/tests/test_watcher.py` |
+| Deployment, Service, ServiceAccount, Role | `k8s/platform/watcher.yaml` |
+
+Every action, alert, warning and recovery goes to the `aiops-events` index (Kibana's AIOps
+decisions panel). Each rollback also shows in `kubectl rollout history` with its reason.
+
+```bash
+curl -s http://$(minikube ip):30082/status | python3 -m json.tool   # latest decision + all numbers
+curl -s http://$(minikube ip):30082/history?n=10
+kubectl -n recommender rollout history deployment/recommender-stable
+```
+
+Verified on the cluster (local images):
+
+| Test | Result |
+|---|---|
+| Bad build (`error_rate: 0.3`) deployed straight to stable | **ROLLBACK** 56 s after it went live: `/recommend 5xx 18.7% now, 3.8% over 5 min; budget burning 37x / 8x. Bad release: local-3 live for 1 min, traffic normal`. Back on build-6, `RECOVERED` 90 s later |
+| Same, second run (after the fix below) | ROLLBACK after 25 s → `HOLD` (cooldown) → `RECOVERED` |
+| Bug found by the first run | 30 s after the rollback the windows still held the bad pods' errors, now judged against the restored build-6 (old, so "no safe fix"): a false `ALERT`. Now `HOLD` during the cooldown; test added |
+| Overload, ~300 → 850 req/s (usual 6) | `HOLD` while the autoscaler went 2 → 6; at 6/6 with p95 400 ms: **SCALE_UP** 6 → 8; cooldown `HOLD`s; still breaking: **SCALE_UP** 8 → 10 (ceiling), then `HOLD` (cooldown) instead of a premature ceiling `ALERT` |
+| Load stops | `RECOVERED` 80 s later; the autoscaler went 10 → 2 pods; after 10 calm minutes **SCALE_RESTORE**: maximum back to 6, annotation removed |
+| `platform.yml` | Builds + tests the watcher (39 tests); its first check returned `OK` with real cluster and log data (RBAC and Elasticsearch both reachable) |
+| Lesson from the load test | The first load tool kept its 128 connections open. A Service balances **connections**, not requests, so all traffic stayed on the 2 original pods (one throttled in 2,556 of 3,356 CPU periods) while the 6 new pods idled. Clients that reconnect spread over all pods: throughput 315 → 850 req/s |
+
 ## Repository layout
 
 | Path | What lives there |
 |---|---|
 | `app/` | Recommender service, model, web page, tests |
-| `aiops/` | Canary gate (done), watcher, ChatOps bot, shared helpers |
-| `k8s/` | Kubernetes manifests (app); `k8s/platform/`: canary gate + traffic generator |
+| `aiops/` | Canary gate, watcher (with `policy.yaml`), ChatOps bot (later), shared helpers |
+| `k8s/` | Kubernetes manifests (app); `k8s/platform/`: canary gate, watcher (+ its RBAC), traffic generator |
 | `ansible/` | Playbooks and roles (setup + deployment) |
 | `infra/` | ELK stack (Compose + Logstash pipeline), index template, Filebeat manifests, Kibana dashboard |
 | `loadtest/` | `traffic_gen/` (always-on background users); Locust load test later |
@@ -525,7 +611,7 @@ throttled. `OPENBLAS_NUM_THREADS=1` in `app/Dockerfile`: 67.9 → 2.9 ms per rec
 - [x] Step 6: Jenkins pipeline + webhook
 - [x] Step 7: ELK + Kibana
 - [x] Step 8: Canary gate
-- [ ] Step 9: Watcher (rollback vs scale)
+- [x] Step 9: Watcher (rollback vs scale)
 - [ ] Step 10: Load test vs bad deploy
 - [ ] Step 11: ChatOps bot
 - [ ] Step 12: Final dashboard + demo

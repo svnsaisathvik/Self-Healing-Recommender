@@ -1,0 +1,70 @@
+# Watcher policy (Step 9): what counts as "bad" for each endpoint, and what
+# the watcher may do about it.
+#
+# The anomaly model learns what is *unusual*; this file says what *matters*.
+# It is part of the watcher image and its unit tests load this exact file, so
+# a typo or an impossible value fails the Jenkins build instead of the
+# watcher. Edit, push, and the pipeline ships it (the watcher's source hash
+# changes, so platform.yml rebuilds and redeploys it).
+
+check_interval_s: 30        # how often the watcher looks
+ingest_lag_s: 15            # logs take ~5-15 s to become searchable; windows end this far back
+
+windows:
+  bucket_s: 15              # one time window for the anomaly model
+  short_s: 60               # "is it still happening?"
+  long_s: 300               # "is it more than a blip?"
+  baseline_min: 60          # history that defines "normal" (anomaly model, usual traffic level)
+
+# ---------------------------------------------------------------- endpoints
+# slo             % of requests that must succeed (not 5xx)
+# latency_p95_ms  95% of requests must be faster than this; null = not judged
+# critical        true: any 5xx breaks the rule at once, however little traffic
+# min_requests    the SLO checks need this many requests in the long window to
+#                 judge (fewer is noise); the critical rule does not wait for it
+defaults:                   # any endpoint not listed below
+  slo: 99.0
+  latency_p95_ms: 1000
+  critical: false
+  min_requests: 20
+
+endpoints:
+  /recommend: { slo: 99.5, latency_p95_ms: 300 }                  # the product itself
+  /feedback:  { slo: 99.9, latency_p95_ms: 300, critical: true }  # a user's click: a 5xx loses it
+  /users:     { slo: 99.0, latency_p95_ms: 500 }
+  /:          { slo: 99.0, latency_p95_ms: 500 }
+  /version:   { slo: 99.0, latency_p95_ms: 500 }
+
+# ------------------------------------------------------------------- layers
+critical:                   # layer 1: hard rule for endpoints marked critical
+  max_5xx: 0                # more 5xx than this in the short window breaks it
+
+error_budget:               # layer 2: SLO burn rate = error rate / (100 - slo)%
+  short_burn: 14            # /recommend (budget 0.5%): 7% errors in the short window
+  long_burn: 6              # ... and 3% in the long one. Both must hold: fast and real.
+
+anomaly:                    # layer 3: Isolation Forest on [requests/s, 5xx share, p95]
+  enabled: true
+  latency_endpoint: /recommend
+  min_training_windows: 40  # needs 10 minutes of history before it is trusted
+  recent_windows: 4         # the last minute
+  share: 0.75               # 3 of the last 4 windows unusual on the worse side: WARN
+                            # (alone it never acts: unusual is not the same as harmful)
+
+# ---------------------------------------------------------------- diagnosis
+diagnosis:
+  release_window_min: 30    # a stable version live for less than this is the suspect
+  surge_ratio: 1.5          # traffic this many times the usual level = load problem
+
+# ------------------------------------------------------------------ actions
+actions:
+  dry_run: false            # true: decide and record, but change nothing
+  cooldown_s: 300           # after an action, wait for its effect to reach the logs
+  max_per_hour: 4           # a runaway loop stops here and alerts instead
+  rollback:
+    enabled: true
+  scale:
+    enabled: true
+    step: 2                 # raise the autoscaler's maxReplicas by this much
+    ceiling: 10             # never above this (the laptop's capacity)
+    restore_after_calm_min: 10   # back to the original maximum after this long without trouble

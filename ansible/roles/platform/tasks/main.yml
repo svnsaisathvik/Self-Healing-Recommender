@@ -1,4 +1,4 @@
-# Deploys the platform services (canary gate, traffic generator):
+# Deploys the platform services (canary gate, watcher, traffic generator):
 #   build + test each image only if its sources changed -> push (dockerhub) or
 #   load into minikube (local) -> apply k8s/platform/ with those tags -> wait.
 
@@ -49,7 +49,7 @@
         mode: "0644"
       changed_when: false            # scratch file, not a change to the system
 
-    - name: Apply canary-gate and traffic-gen
+    - name: Apply canary-gate, watcher and traffic-gen
       kubernetes.core.k8s:
         state: present
         apply: true
@@ -82,6 +82,25 @@
   until: platform_gate_health.status == 200
   retries: 15
   delay: 2
+
+# The watcher's first check proves its whole chain works: its ServiceAccount
+# may read the Deployment and autoscaler, and Elasticsearch answers.
+- name: Check the watcher can see the cluster and the logs
+  ansible.builtin.uri:
+    url: >-
+      http://{{ (platform_nodes.resources[0].status.addresses
+                 | selectattr('type', 'equalto', 'InternalIP') | first).address }}:{{ watcher_node_port }}/status
+    return_content: true
+  register: platform_watcher_status
+  until: >-
+    platform_watcher_status.status == 200
+    and platform_watcher_status.json.decision not in ['STARTING', 'ERROR']
+  retries: 20
+  delay: 3
+
+- name: Show the watcher's first verdict
+  ansible.builtin.debug:
+    msg: "{{ platform_watcher_status.json.decision }}: {{ platform_watcher_status.json.reason }}"
 
 - name: Show the images in use
   ansible.builtin.debug:

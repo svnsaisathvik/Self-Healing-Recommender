@@ -18,6 +18,17 @@
         "stable_version": { "type": "keyword" },
         "reason":         { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 1024 } } },
         "failed_checks":  { "type": "keyword" },
+        "triggered_by":   { "type": "keyword" },
+        "intended":       { "type": "keyword" },
+        "executed":       { "type": "boolean" },
+        "dry_run":        { "type": "boolean" },
+        "target": { "properties": {
+          "from_image": { "type": "keyword" }, "to_image": { "type": "keyword" },
+          "max_replicas": { "type": "integer" }, "original_max": { "type": "integer" } } },
+        "traffic": { "properties": {
+          "current_rps": { "type": "float" }, "baseline_rps": { "type": "float" }, "surge": { "type": "boolean" } } },
+        "hpa": { "properties": {
+          "current": { "type": "integer" }, "max": { "type": "integer" }, "cpu_pct": { "type": "float" } } },
         "canary": { "properties": {
           "requests": { "type": "integer" }, "errors": { "type": "integer" }, "error_rate": { "type": "float" },
           "p50_ms": { "type": "float" }, "p95_ms": { "type": "float" } } },

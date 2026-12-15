@@ -6,6 +6,16 @@ kind: Kustomization
 resources:
   - {{ k8s_manifest_dir | relpath(recommender_overlay_dir.path) }}
 patches:
+  # Shown by `kubectl rollout history`. Also replaces the cause the watcher
+  # writes on a rollback, which Kubernetes would otherwise copy to this deploy.
+  - target: { kind: Deployment, name: recommender-stable }
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: recommender-stable
+        annotations:
+          kubernetes.io/change-cause: "deploy {{ recommender_stable_image | basename }} (ansible, track={{ deploy_track }})"
   - target: { kind: Deployment, name: recommender-stable }
     patch: |-
       - op: replace

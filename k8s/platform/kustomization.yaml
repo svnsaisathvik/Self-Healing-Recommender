@@ -1,6 +1,7 @@
 # Platform services beside the recommender (same namespace):
 #   canary-gate  - judges each canary build (Step 8)
 #   traffic-gen  - background users, so there are always logs to judge
+#   watcher      - protects the stable version after release (Step 9)
 #
 #   kubectl apply -k k8s/platform/
 # Ansible (roles/platform) wraps this in an overlay that sets each image's
@@ -11,6 +12,7 @@ namespace: recommender
 resources:
   - canary-gate.yaml
   - traffic-gen.yaml
+  - watcher.yaml
 labels:
   - pairs:
       app.kubernetes.io/part-of: self-protecting-recommender
@@ -18,4 +20,6 @@ images:
   - name: canary-gate
     newTag: dev
   - name: traffic-gen
+    newTag: dev
+  - name: watcher
     newTag: dev

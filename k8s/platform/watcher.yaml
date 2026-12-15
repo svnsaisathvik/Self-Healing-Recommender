@@ -1,0 +1,115 @@
+# Watcher (Step 9): checks the stable recommender every 30 s from its logs in
+# Elasticsearch and protects it as aiops/watcher/policy.yaml says: roll back a
+# bad release, raise the autoscaler's maximum under overload, alert otherwise.
+#
+# It is the only platform service that changes the cluster, so it gets its own
+# ServiceAccount whose Role allows exactly that and nothing more.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: watcher
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: watcher
+rules:
+  - apiGroups: ["apps"]                       # read + change the stable image (rollback)
+    resources: ["deployments"]
+    resourceNames: ["recommender-stable"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["apps"]                       # find the previous version
+    resources: ["replicasets"]
+    verbs: ["list"]
+  - apiGroups: ["autoscaling"]                # read + raise maxReplicas (scale up)
+    resources: ["horizontalpodautoscalers"]
+    resourceNames: ["recommender-stable"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: watcher
+subjects:
+  - kind: ServiceAccount
+    name: watcher
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: watcher
+  labels:
+    app: watcher
+spec:
+  replicas: 1                     # exactly one: two watchers could both act on one problem
+  strategy:
+    type: Recreate
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: watcher
+  template:
+    metadata:
+      labels:
+        app: watcher
+    spec:
+      serviceAccountName: watcher
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: watcher
+          image: watcher
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: ES_URL
+              value: http://host.minikube.internal:9200
+            - name: WATCHER_DRY_RUN       # "true": decide and record, change nothing
+              value: "false"
+          resources:
+            requests: { cpu: 50m, memory: 160Mi }
+            limits:   { cpu: 500m, memory: 384Mi }
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: watcher
+  labels:
+    app: watcher
+spec:
+  type: NodePort                  # http://<minikube ip>:30082/status
+  selector:
+    app: watcher
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30082
