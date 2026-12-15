@@ -125,6 +125,15 @@ def test_anomaly_alone_only_warns():
     assert d.decision == "WARN" and "no action" in d.reason
 
 
+def test_tiny_shift_in_a_very_steady_hour_is_not_a_warning():
+    # Seen after build-7: p95 3.0 -> 3.4 ms flagged as unusual by a tight baseline.
+    steady = [(6.5, 0.0, 3.0 + RNG.normal(0, 0.05)) for _ in range(200)]
+    snap = snapshot(rec_p95=3.4, baseline=steady, recent=[(6.5, 0.0, 3.4)] * 4)
+    a = detect.check_anomaly(POLICY, snap)
+    assert not a["flagged"], a
+    assert decide(snap, cluster()).decision == "OK"
+
+
 def test_anomaly_model_waits_for_history():
     a = detect.check_anomaly(POLICY, snapshot(baseline=windows(10)))
     assert a["skipped"] and not a["flagged"]

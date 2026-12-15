@@ -154,7 +154,9 @@ def check_anomaly(policy: Policy, snap: Snapshot) -> dict:
     model = IsolationForest(n_estimators=200, contamination="auto", random_state=0).fit(train)
     flagged = model.predict(test) == -1
     median = np.median(train, axis=0)
-    worse = (test[:, 1] > median[1]) | (test[:, 2] > median[2])     # more errors or slower
+    # Only the worse side counts, and only by a margin a user would notice.
+    worse = ((test[:, 1] > median[1] + policy.anomaly_min_error_increase)
+             | (test[:, 2] > median[2] + policy.anomaly_min_latency_increase_ms))
     share = float(np.mean(flagged & worse))
     return {"flagged": share >= policy.anomaly_share, "share": round(share, 3),
             "windows": len(snap.recent), "training_windows": len(snap.baseline),

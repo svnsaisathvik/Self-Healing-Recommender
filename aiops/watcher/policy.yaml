@@ -50,6 +50,9 @@ anomaly:                    # layer 3: Isolation Forest on [requests/s, 5xx shar
   recent_windows: 4         # the last minute
   share: 0.75               # 3 of the last 4 windows unusual on the worse side: WARN
                             # (alone it never acts: unusual is not the same as harmful)
+  min_latency_increase_ms: 20   # "worse" means p95 at least this much above normal ...
+  min_error_increase: 0.01      # ... or 5xx share at least 1 point above normal. A very
+                                # steady hour makes 3.0 -> 3.4 ms look unusual; nobody notices that.
 
 # ---------------------------------------------------------------- diagnosis
 diagnosis:

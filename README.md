@@ -527,7 +527,7 @@ has its own SLO, so a low-traffic but important path is not drowned out by a bus
 | `critical_rule` | A critical endpoint has any 5xx in the last minute | No sample size needed: one lost write matters even at 3 requests/min |
 | `error_budget` | Burn rate (error rate ÷ (100 − SLO)%) ≥ 14 over 1 min **and** ≥ 6 over 5 min | Google SRE multi-window burn rate: fast to fire, but a single burst does not page |
 | `latency_slo` | p95 above the limit in both windows | Same idea for slowness |
-| anomaly (Isolation Forest) | 3 of the last 4 windows unusual on the worse side vs the last hour | **Only warns.** Unusual is not the same as harmful |
+| anomaly (Isolation Forest) | 3 of the last 4 windows unusual vs the last hour **and** worse by a noticeable margin (p95 +20 ms or 5xx +1 point) | **Only warns.** Unusual is not the same as harmful |
 
 SLO checks need ≥ 20 requests in 5 min per endpoint; with fewer, only the critical rule
 judges. The policy is part of the watcher image and its tests load the real file: a typo
@@ -565,7 +565,7 @@ Deployment and autoscaler, and `list` ReplicaSets. Nothing else, no Secrets.
 | Kubernetes API (standard library, in-cluster token) | `aiops/watcher/kube.py` |
 | Guards, events, loop | `aiops/watcher/engine.py` |
 | HTTP: `/status`, `/history`, `/policy`, `POST /check` (NodePort 30082) | `aiops/watcher/main.py` |
-| Tests (39, in the image's `test` stage) | `aiops/tests/test_watcher.py` |
+| Tests (40, in the image's `test` stage) | `aiops/tests/test_watcher.py` |
 | Deployment, Service, ServiceAccount, Role | `k8s/platform/watcher.yaml` |
 
 Every action, alert, warning and recovery goes to the `aiops-events` index (Kibana's AIOps
@@ -586,7 +586,9 @@ Verified on the cluster (local images):
 | Bug found by the first run | 30 s after the rollback the windows still held the bad pods' errors, now judged against the restored build-6 (old, so "no safe fix"): a false `ALERT`. Now `HOLD` during the cooldown; test added |
 | Overload, ~300 → 850 req/s (usual 6) | `HOLD` while the autoscaler went 2 → 6; at 6/6 with p95 400 ms: **SCALE_UP** 6 → 8; cooldown `HOLD`s; still breaking: **SCALE_UP** 8 → 10 (ceiling), then `HOLD` (cooldown) instead of a premature ceiling `ALERT` |
 | Load stops | `RECOVERED` 80 s later; the autoscaler went 10 → 2 pods; after 10 calm minutes **SCALE_RESTORE**: maximum back to 6, annotation removed |
-| `platform.yml` | Builds + tests the watcher (39 tests); its first check returned `OK` with real cluster and log data (RBAC and Elasticsearch both reachable) |
+| `platform.yml` | Builds + tests the watcher; its first check returned `OK` with real cluster and log data (RBAC and Elasticsearch both reachable) |
+| Jenkins build #7 | Watcher built, tested and pushed to Docker Hub by the pipeline; first verdict `OK`; build-7 promoted |
+| Noise found after build #7 | The hour before was so steady that p95 3.0 → 3.4 ms counted as unusual: a `WARN` on a normal deploy. Windows now count as worse only by a margin a user would notice (`anomaly.min_latency_increase_ms`, `min_error_increase`); test added |
 | Lesson from the load test | The first load tool kept its 128 connections open. A Service balances **connections**, not requests, so all traffic stayed on the 2 original pods (one throttled in 2,556 of 3,356 CPU periods) while the 6 new pods idled. Clients that reconnect spread over all pods: throughput 315 → 850 req/s |
 
 ## Repository layout

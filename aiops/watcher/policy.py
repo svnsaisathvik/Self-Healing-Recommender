@@ -50,6 +50,8 @@ class Policy:
     anomaly_min_training_windows: int
     anomaly_recent_windows: int
     anomaly_share: float
+    anomaly_min_latency_increase_ms: float
+    anomaly_min_error_increase: float
     release_window_min: float
     surge_ratio: float
     dry_run: bool
@@ -149,7 +151,8 @@ def parse(data: dict) -> Policy:
     crit = _section(data, "critical", {"max_5xx"})
     budget = _section(data, "error_budget", {"short_burn", "long_burn"})
     anomaly = _section(data, "anomaly", {"enabled", "latency_endpoint", "min_training_windows",
-                                         "recent_windows", "share"})
+                                         "recent_windows", "share", "min_latency_increase_ms",
+                                         "min_error_increase"})
     latency_ep = anomaly.get("latency_endpoint")
     if not isinstance(latency_ep, str) or not latency_ep.startswith("/"):
         raise PolicyError("anomaly.latency_endpoint: must be a path starting with /")
@@ -183,6 +186,8 @@ def parse(data: dict) -> Policy:
         anomaly_min_training_windows=_num(anomaly, "min_training_windows", "anomaly.", 5, 100_000, integer=True),
         anomaly_recent_windows=recent,
         anomaly_share=_num(anomaly, "share", "anomaly.", 0.01, 1),
+        anomaly_min_latency_increase_ms=_num(anomaly, "min_latency_increase_ms", "anomaly.", 0, 60_000),
+        anomaly_min_error_increase=_num(anomaly, "min_error_increase", "anomaly.", 0, 1),
         release_window_min=_num(diag, "release_window_min", "diagnosis.", 1, 7 * 24 * 60),
         surge_ratio=_num(diag, "surge_ratio", "diagnosis.", 1.05, 100),
         dry_run=dry_run,
