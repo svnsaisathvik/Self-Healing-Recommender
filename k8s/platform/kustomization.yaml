@@ -2,6 +2,7 @@
 #   canary-gate  - judges each canary build (Step 8)
 #   traffic-gen  - background users, so there are always logs to judge
 #   watcher      - protects the stable version after release (Step 9)
+#   chatops      - explains decisions, answers questions; read-only (Step 11)
 #
 #   kubectl apply -k k8s/platform/
 # Ansible (roles/platform) wraps this in an overlay that sets each image's
@@ -13,6 +14,7 @@ resources:
   - canary-gate.yaml
   - traffic-gen.yaml
   - watcher.yaml
+  - chatops.yaml
 labels:
   - pairs:
       app.kubernetes.io/part-of: self-protecting-recommender
@@ -22,4 +24,6 @@ images:
   - name: traffic-gen
     newTag: dev
   - name: watcher
+    newTag: dev
+  - name: chatops
     newTag: dev

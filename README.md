@@ -224,7 +224,7 @@ on this machine (`inventory.ini` has only `localhost`).
 | `vault` | Runs Vault in Docker, initialises it (first run), unseals it, enables KV v2 + audit log, writes the read-only `deployer` policy, creates the `deployer` AppRole, and checks that role can read but not write |
 | `recommender` | Gets the image into the cluster (local load or Docker Hub push), applies `k8s/` with that image (`deploy_track=stable`: every stable pod, canary to 0; `deploy_track=canary`: one canary pod, stable unchanged), waits for the rollout, then checks `/version` reports the new build |
 | `elk` | Starts Elasticsearch, Logstash and Kibana (`infra/elk/`), installs the index template and 7-day retention, imports the Kibana dashboard, deploys Filebeat to minikube, then checks one request reaches Elasticsearch |
-| `platform` | Builds, tests and publishes the canary-gate, watcher and traffic-gen images when their sources change (tag `src-<hash>`), applies `k8s/platform/`, checks the watcher's first verdict |
+| `platform` | Builds, tests and publishes the canary-gate, watcher, chatops and traffic-gen images when their sources change (tag `src-<hash>`), puts the Groq key from Vault into the `chatops-groq` Secret, applies `k8s/platform/`, checks the watcher's first verdict and that the bot reaches the watcher |
 | `canary_verdict` | Finds when the canary pod became ready, polls the gate until it decides; on ABORT removes the canary and fails |
 | `dockerhub` | Shared: reads the Docker Hub token from Vault with the AppRole, logs in (and out, `tasks_from: logout`) |
 | `jenkins_host` | One-time, with sudo: gives the `jenkins` user Docker access, a kubectl binary matching the cluster, a kubeconfig for minikube, and `python3-venv`; its handler restarts Jenkins only if the group membership changed |
@@ -665,13 +665,113 @@ Build 11 then switched the fault off again.
 | Errors | none | none |
 | Watcher's answer | `HOLD` (autoscaler) → **SCALE_UP** ×2 → `ALERT` at the ceiling → `SCALE_RESTORE` | **ROLLBACK** in < 1 min, `RECOVERED` 90 s later |
 
+## ChatOps bot
+
+A web page at `http://$(minikube ip):30083/` for whoever is on call:
+
+- **Left: chat.** Ask in plain English, for example "what happened at 21:13?" or "why was
+  build-10 rolled back, and what did it change?". The answer comes from the platform's own
+  data, with the times in IST.
+- **Right: "What the platform did".** Every canary verdict and watcher action as it
+  happens. Rollbacks, aborts, scale-ups, alerts and no-data events are explained by the LLM.
+  Routine ones (promote, recovered, warn) show their reason as is. After a restart the last
+  12 decisions of the day are shown again.
+- **Top bar:** the live version, how long it has been live, pods, traffic and the watcher's
+  latest verdict.
+
+### How it answers
+
+One LLM (Groq, `openai/gpt-oss-120b`) is given a short description of the platform and its
+rules, plus five **read-only tools**. It picks the tools it needs (at most 4 rounds), then
+answers from their results only.
+
+| Tool | Reads | Used for |
+|---|---|---|
+| `current_status` | watcher `/status` | "is everything healthy?" |
+| `recent_decisions` | `aiops-events` (last N minutes or around a time) | "what happened at 20:24?" |
+| `metrics_timeline` | `recommender-logs-*` aggregations: req/s, 5xx share, p95, versions | "how was latency during the spike?" |
+| `build_changes` | the build's commit (from the logs), then the GitHub commits API: message, files, short diff | "what did build-10 change?" |
+| `watcher_policy` | watcher `/policy` | "what is the SLO for /recommend?" |
+
+### Why it only explains
+
+The bot cannot deploy, roll back or scale. Acting stays with the watcher, whose rules are
+fixed, tested and repeatable. An LLM is good at turning numbers and a diff into a
+sentence, but it is not reliable enough to take actions.
+
+The bot is built so that a wrong or tricked answer cannot change the platform:
+
+- No Kubernetes rights at all: no ServiceAccount token is mounted.
+- Every tool only reads, and tool results go to the model as data.
+- A commit message that tries to give the model instructions can at worst produce a wrong
+  sentence on this page.
+
+### What is sent to Groq
+
+Only compact summaries:
+
+- decision reasons and numbers;
+- per-minute aggregates;
+- the commit message, file names and up to 700 characters of the diff.
+
+Never sent: raw log lines, user ids or the commit author. Each tool result is cut to about
+1,000 tokens.
+
+### Limits and failure
+
+| Situation | What happens |
+|---|---|
+| Groq free tier: 8,000 tokens a minute per model | On HTTP 429 the client waits once if Groq asks for a short pause (≤ 8 s), then tries `openai/gpt-oss-20b`, which has its own limit |
+| An event storm | At most 6 LLM explanations per 10 minutes (`FEED_LLM_BUDGET`); the rest show the plain reason |
+| Groq down, or no key | Chat says the model is unavailable and points to Kibana and the watcher's `/status`; the timeline keeps working without explanations |
+| Too many questions | 15 per minute, then HTTP 429 |
+
+### The Groq key
+
+1. Vault, `secret/recommender/groq`.
+2. Ansible (`roles/platform/tasks/groq.yml`) reads it with the read-only deployer AppRole. Every task that touches it has `no_log`.
+3. Ansible stores it in the Kubernetes Secret `chatops-groq`.
+4. The pod reads it as the environment variable `GROQ_API_KEY`.
+
+When the key in Vault changes, the next `platform.yml` run updates the Secret and restarts
+the bot. The key is never in the repository, the image or a log.
+
+| Piece | Where |
+|---|---|
+| Groq client (429 retry, fallback model, error text without account details) | `aiops/chatops/groq.py` |
+| Tools, time windows in IST | `aiops/chatops/tools.py` |
+| System prompt + tool loop | `aiops/chatops/agent.py` |
+| Live timeline (explanations stored in `aiops-events` as `component: chatops`) | `aiops/chatops/feed.py` |
+| HTTP: `/`, `POST /api/ask`, `/api/feed`, `/api/status`, `/health` (NodePort 30083) | `aiops/chatops/main.py` |
+| The page (no build step; escapes everything, then allows bold, `code` and lists) | `aiops/chatops/static/index.html` |
+| Tests (22, scripted fake LLM, no network) | `aiops/tests/test_chatops.py` |
+| Deployment, Service | `k8s/platform/chatops.yaml` |
+
+Verified on the cluster:
+
+| Question or check | Result |
+|---|---|
+| "Is everything healthy right now?" | Live version, all SLOs met, traffic vs usual (`current_status`, 2.4 s) |
+| "What happened at 21:13?" | The build-10 ROLLBACK with its reason (`recent_decisions`, 2.7 s) |
+| "Why was build-10 rolled back, and what did that build change?" | p95 403 ms > 300 ms with normal traffic, rolled back to build-9 at 21:13:34. Then from GitHub: commit `83f10f2` set `extra_latency_ms` 0 → 400 and `delay_seconds` 0 → 300 in `app/faults.json` (`recent_decisions` + `build_changes`, 3.0 s) |
+| "Why did the watcher scale up at 20:24 instead of rolling back?" | Traffic 84x usual, so a load problem; the surge check comes before the release check, so no rollback. Took 3 prompt fixes, below |
+| LLM explanation of the build-10 rollback (timeline path, run in the pod) | Cause, numbers and the `faults.json` change, plus what to check next (2.6 s) |
+| First live test hit the free-tier limit | HTTP 429 (8,000 tokens/min). The bot answered "model unavailable" instead of failing. Fixed with the retry, the fallback model and smaller tool results |
+| `platform.yml` | Key from Vault into the Secret, bot tested + deployed, `/api/status` reached the watcher through its Service; no ServiceAccount token in the pod |
+
+The 20:24 question needed three prompt fixes:
+
+1. The model first claimed that only errors cause rollbacks. The prompt now lists the watcher's diagnosis order.
+2. It then claimed there was no recent release. In fact build-8 was 4 minutes old, so the prompt now says the surge check wins even after a release.
+3. It looked at the latest events instead of 20:24. The prompt now tells it to pass `around="HH:MM"` when a question names a time.
+
 ## Repository layout
 
 | Path | What lives there |
 |---|---|
 | `app/` | Recommender service, model, web page, tests |
-| `aiops/` | Canary gate, watcher (with `policy.yaml`), ChatOps bot (later), shared helpers |
-| `k8s/` | Kubernetes manifests (app); `k8s/platform/`: canary gate, watcher (+ its RBAC), traffic generator |
+| `aiops/` | Canary gate, watcher (with `policy.yaml`), ChatOps bot (`chatops/`, with its page), shared helpers |
+| `k8s/` | Kubernetes manifests (app); `k8s/platform/`: canary gate, watcher (+ its RBAC), ChatOps bot, traffic generator |
 | `ansible/` | Playbooks and roles (setup + deployment) |
 | `infra/` | ELK stack (Compose + Logstash pipeline), index template, Filebeat manifests, Kibana dashboard |
 | `loadtest/` | `traffic_gen/` (always-on background users); `locust/` (load test, `run.sh`) |
@@ -689,5 +789,5 @@ Build 11 then switched the fault off again.
 - [x] Step 8: Canary gate
 - [x] Step 9: Watcher (rollback vs scale)
 - [x] Step 10: Load test vs bad deploy
-- [ ] Step 11: ChatOps bot
+- [x] Step 11: ChatOps bot
 - [ ] Step 12: Final dashboard + demo

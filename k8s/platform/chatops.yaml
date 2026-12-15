@@ -1,0 +1,100 @@
+# ChatOps bot (Step 11): answers questions about the platform in plain English
+# and explains each canary-gate / watcher decision on a live timeline.
+#
+# It only reads: Elasticsearch (logs and decisions), the watcher's /status and
+# /policy, and the public GitHub commits API. It has no Kubernetes permissions at
+# all (no ServiceAccount token is mounted), so a confused or tricked model cannot
+# change anything; acting stays with the watcher's fixed policy.
+#
+# The Groq key comes from the Secret chatops-groq, which Ansible (roles/platform)
+# fills from Vault (secret/recommender/groq). Without it the page still works:
+# the feed falls back to one-line templates and chat says the model is offline.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chatops
+  labels:
+    app: chatops
+spec:
+  replicas: 1                     # one feed writer, so each decision is explained once
+  strategy:
+    type: Recreate
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: chatops
+  template:
+    metadata:
+      labels:
+        app: chatops
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: chatops
+          image: chatops
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: ES_URL
+              value: http://host.minikube.internal:9200
+            - name: WATCHER_URL
+              value: http://watcher:8080
+            - name: GITHUB_REPO
+              value: svnsaisathvik/Self-Healing-Recommender
+            - name: GROQ_MODEL
+              value: openai/gpt-oss-120b
+            - name: GROQ_FALLBACK_MODEL  # used when the main model hits its per-minute limit
+              value: openai/gpt-oss-20b
+            - name: FEED_LLM_BUDGET      # LLM explanations per 10 minutes; the rest get templates
+              value: "6"
+            - name: GROQ_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: chatops-groq
+                  key: api-key
+                  optional: true
+          resources:
+            requests: { cpu: 20m, memory: 96Mi }
+            limits:   { cpu: 300m, memory: 256Mi }
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chatops
+  labels:
+    app: chatops
+spec:
+  type: NodePort                  # http://<minikube ip>:30083/
+  selector:
+    app: chatops
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30083

@@ -1,6 +1,7 @@
-# Deploys the platform services (canary gate, watcher, traffic generator):
+# Deploys the platform services (canary gate, watcher, ChatOps bot, traffic generator):
 #   build + test each image only if its sources changed -> push (dockerhub) or
-#   load into minikube (local) -> apply k8s/platform/ with those tags -> wait.
+#   load into minikube (local) -> Groq key from Vault into a Secret ->
+#   apply k8s/platform/ with those tags -> wait -> check each service answers.
 
 - name: Check settings
   ansible.builtin.assert:
@@ -33,6 +34,9 @@
         tasks_from: logout
       when: image_source == 'dockerhub'
 
+- name: Give the ChatOps bot its Groq key
+  ansible.builtin.include_tasks: groq.yml
+
 - name: Apply the manifests with these images
   block:
     - name: Create a temporary overlay folder
@@ -49,7 +53,7 @@
         mode: "0644"
       changed_when: false            # scratch file, not a change to the system
 
-    - name: Apply canary-gate, watcher and traffic-gen
+    - name: Apply canary-gate, watcher, chatops and traffic-gen
       kubernetes.core.k8s:
         state: present
         apply: true
@@ -61,6 +65,12 @@
         state: absent
       when: platform_overlay_dir.path is defined
       changed_when: false            # scratch folder, not a change to the system
+
+# Environment variables are read when a pod starts: a new key needs a new pod.
+- name: Restart the bot when its key changed
+  ansible.builtin.command: kubectl -n {{ k8s_namespace }} rollout restart deployment/chatops
+  when: platform_groq_secret is changed
+  changed_when: true
 
 - name: Wait for the rollouts
   ansible.builtin.command: >-
@@ -101,6 +111,18 @@
 - name: Show the watcher's first verdict
   ansible.builtin.debug:
     msg: "{{ platform_watcher_status.json.decision }}: {{ platform_watcher_status.json.reason }}"
+
+# /api/status goes through the bot to the watcher, so it proves the Service
+# names resolve. The Groq call itself is not tested here: it would spend quota.
+- name: Check the ChatOps bot answers and reaches the watcher
+  ansible.builtin.uri:
+    url: >-
+      http://{{ (platform_nodes.resources[0].status.addresses
+                 | selectattr('type', 'equalto', 'InternalIP') | first).address }}:{{ chatops_node_port }}/api/status
+  register: platform_chatops_status
+  until: platform_chatops_status.status == 200
+  retries: 15
+  delay: 2
 
 - name: Show the images in use
   ansible.builtin.debug:

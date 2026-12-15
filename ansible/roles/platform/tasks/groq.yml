@@ -1,0 +1,52 @@
+# Gives the ChatOps bot its Groq API key: Vault (secret/recommender/groq, read
+# with the read-only deployer AppRole) -> Kubernetes Secret chatops-groq.
+# The key is never written to disk, the repository, the image or the logs.
+
+- name: Load AppRole credentials
+  ansible.builtin.set_fact:
+    platform_vault_role_id: >-
+      {{ lookup('env', 'VAULT_ROLE_ID') or (lookup('file', vault_approle_file) | from_json).role_id }}
+    platform_vault_secret_id: >-
+      {{ lookup('env', 'VAULT_SECRET_ID') or (lookup('file', vault_approle_file) | from_json).secret_id }}
+  no_log: "{{ vault_no_log }}"
+
+- name: Read the Groq API key from Vault
+  ansible.builtin.set_fact:
+    platform_groq_key: >-
+      {{ (lookup('community.hashi_vault.vault_kv2_get', vault_secret_prefix ~ '/groq',
+                 engine_mount_point=vault_kv_mount, url=vault_addr, auth_method='approle',
+                 role_id=platform_vault_role_id | trim,
+                 secret_id=platform_vault_secret_id | trim).secret.api_key) | trim }}
+  no_log: "{{ vault_no_log }}"
+
+- name: Check the key looks like a Groq key
+  ansible.builtin.assert:
+    that: platform_groq_key is match('^gsk_[A-Za-z0-9]{20,}$')
+    fail_msg: "secret/recommender/groq field api_key is not a Groq key (gsk_...)"
+    quiet: true
+  no_log: "{{ vault_no_log }}"
+
+- name: Store the key as the Secret the bot reads
+  kubernetes.core.k8s:
+    state: present
+    apply: true
+    definition:
+      apiVersion: v1
+      kind: Secret
+      type: Opaque
+      metadata:
+        name: "{{ chatops_secret_name }}"
+        namespace: "{{ k8s_namespace }}"
+        labels:
+          app: chatops
+          app.kubernetes.io/part-of: self-protecting-recommender
+      data:
+        api-key: "{{ platform_groq_key | b64encode }}"
+  register: platform_groq_secret
+  no_log: "{{ vault_no_log }}"
+
+- name: Forget the key
+  ansible.builtin.set_fact:
+    platform_groq_key: ""
+    platform_vault_secret_id: ""
+  no_log: "{{ vault_no_log }}"

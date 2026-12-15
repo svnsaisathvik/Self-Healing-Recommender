@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>On-call assistant · Self-Protecting Recommender</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --fog: #EEF1F4;
+    --paper: #FFFFFF;
+    --ink: #1C2733;
+    --muted: #5B6B7A;
+    --line: #D3DAE1;
+    --blue: #2563A8;      /* scaling, and the one interactive colour */
+    --orange: #B8470F;    /* rollback / abort */
+    --green: #2F7D4F;     /* promote / recovered */
+    --crimson: #A3123A;   /* alert / no data */
+    --grey: #6E7B87;      /* warn, other */
+    --radius-s: 6px;
+    --radius-l: 14px;
+    font-family: "Atkinson Hyperlegible", "Segoe UI", system-ui, sans-serif;
+    font-size: 16px;
+    line-height: 1.5;
+    color: var(--ink);
+    background: var(--fog);
+  }
+  * { box-sizing: border-box; }
+  /* one screen: the question box stays in view; each column scrolls on its own */
+  body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* status bar: what is live right now */
+  .bar { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem 1.5rem;
+         padding: .9rem 1.5rem; background: var(--ink); color: #E8EDF2; }
+  .bar h1 { font-size: 1.05rem; margin: 0; font-weight: 700; }
+  .bar .live { display: flex; align-items: baseline; gap: .5rem; }
+  .bar .state { font-weight: 700; padding: .05rem .55rem; border-radius: var(--radius-s); background: #2E3B49; }
+  .bar .state.ok { background: #24573A; }
+  .bar .state.bad { background: #7D1A33; }
+  .bar .state.hold { background: #3B4F6B; }
+  .bar .detail { color: #AEBBC7; font-size: .9rem; }
+
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 3fr) minmax(300px, 2fr);
+         gap: 1.5rem; padding: 1.5rem; max-width: 1400px; width: 100%; margin: 0 auto; }
+
+  /* conversation */
+  .chat { display: flex; flex-direction: column; background: var(--paper); border-radius: var(--radius-l);
+          border: 1px solid var(--line); min-height: 0; }
+  .log { flex: 1; overflow-y: auto; padding: 1.5rem; display: flex; flex-direction: column; gap: 1.1rem; }
+  .intro h2 { font-size: 1.6rem; line-height: 1.2; margin: 0 0 .4rem; max-width: 22ch; }
+  .intro p { margin: 0 0 1rem; color: var(--muted); max-width: 60ch; }
+  .starters { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .starters button { font: inherit; font-size: .95rem; color: var(--blue); background: #E9F0F8;
+                     border: 1px solid #C9D9EC; border-radius: 999px; padding: .35rem .9rem; cursor: pointer; }
+  .starters button:hover { background: #DCE8F5; }
+  .msg { max-width: 68ch; }
+  .msg.user { align-self: flex-end; background: var(--blue); color: #fff; padding: .55rem .9rem;
+              border-radius: var(--radius-l) var(--radius-l) var(--radius-s) var(--radius-l); }
+  .msg.bot { align-self: flex-start; }
+  .msg.bot .text { white-space: pre-wrap; }
+  .msg.bot ul { margin: .3rem 0; padding-left: 1.2rem; white-space: normal; }
+  .msg.bot code { font-size: .9em; background: var(--fog); padding: .05rem .3rem; border-radius: 4px; }
+  .msg.bot .used { margin-top: .35rem; font-size: .85rem; color: var(--muted); }
+  .msg.bot.error .text { color: var(--crimson); }
+  .thinking { color: var(--muted); font-style: italic; }
+
+  form { display: flex; gap: .6rem; padding: 1rem; border-top: 1px solid var(--line); }
+  input[type=text] { flex: 1; font: inherit; padding: .7rem .9rem; border: 1px solid var(--line);
+                     border-radius: var(--radius-s); background: var(--fog); color: var(--ink); }
+  form button { font: inherit; font-weight: 700; padding: .7rem 1.2rem; border: 0; border-radius: var(--radius-s);
+                background: var(--ink); color: #fff; cursor: pointer; }
+  form button:disabled { opacity: .5; cursor: wait; }
+  :focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+
+  /* the flight recorder: what the platform did, newest first */
+  .recorder { min-height: 0; overflow-y: auto; padding: 0 .5rem 0 .75rem; }   /* left room for the dots */
+  .recorder h2 { font-size: 1.05rem; margin: 0 0 .2rem; }
+  .recorder > p { margin: 0 0 1rem; color: var(--muted); font-size: .9rem; }
+  .timeline { list-style: none; margin: 0; padding: 0 0 0 1.4rem; border-left: 2px solid var(--line); }
+  .timeline li { position: relative; padding: 0 0 1.2rem .4rem; }
+  .timeline li::before { content: ""; position: absolute; left: -1.4rem; top: .35rem; width: 14px; height: 14px;
+                         margin-left: -8px; border-radius: 50%; background: var(--paper); border: 3px solid var(--kind); }
+  .timeline .head { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
+  .timeline .time { color: var(--muted); font-size: .9rem; }
+  .timeline .what { font-weight: 700; color: var(--kind); }
+  .timeline .ver { font-size: .9rem; }
+  .timeline .text { margin: .15rem 0 0; font-size: .95rem; max-width: 60ch; white-space: pre-wrap; }
+  .timeline .by { font-size: .8rem; color: var(--muted); }
+  .k-rollback { --kind: var(--orange); }
+  .k-scale { --kind: var(--blue); }
+  .k-good { --kind: var(--green); }
+  .k-alert { --kind: var(--crimson); }
+  .k-other { --kind: var(--grey); }
+  .empty { color: var(--muted); font-size: .95rem; }
+  li.fresh::before { animation: ping 1.2s ease-out 2; }
+  @keyframes ping { 0% { box-shadow: 0 0 0 0 var(--kind); } 100% { box-shadow: 0 0 0 10px transparent; } }
+  @media (prefers-reduced-motion: reduce) { li.fresh::before { animation: none; } }
+
+  @media (max-width: 860px) {
+    body { height: auto; }
+    main { grid-template-columns: 1fr; padding: 1rem; }
+    .chat { height: 75vh; }
+    .recorder { overflow: visible; }
+  }
+</style>
+</head>
+<body>
+<header class="bar">
+  <h1>On-call assistant</h1>
+  <div class="live" aria-live="polite">
+    <span id="state" class="state">checking</span>
+    <span id="version" class="num"></span>
+  </div>
+  <span id="detail" class="detail num"></span>
+</header>
+
+<main>
+  <section class="chat" aria-label="Conversation">
+    <div class="log" id="log">
+      <div class="intro" id="intro">
+        <h2>Ask what the platform did, and why.</h2>
+        <p>Answers come from the decision log, the watcher's live numbers and each build's git changes.
+           Times are India Standard Time. This assistant explains; it never deploys, rolls back or scales.</p>
+        <div class="starters">
+          <button type="button">Is everything healthy right now?</button>
+          <button type="button">What happened in the last hour?</button>
+          <button type="button">Why was the last rollback done?</button>
+          <button type="button">What do the SLOs say for /recommend?</button>
+        </div>
+      </div>
+    </div>
+    <form id="ask">
+      <input id="q" type="text" aria-label="Your question" maxlength="500" autocomplete="off"
+             placeholder="For example: what happened at 21:13?" required>
+      <button id="send" type="submit">Ask</button>
+    </form>
+  </section>
+
+  <aside class="recorder" aria-label="What the platform did">
+    <h2>What the platform did</h2>
+    <p>Canary verdicts and watcher actions as they happen, explained in plain English.</p>
+    <ol class="timeline" id="timeline"></ol>
+    <p class="empty" id="empty">Nothing since this assistant started. Decisions appear here within seconds.</p>
+  </aside>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const turns = [];
+let seen = 0;
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+}
+// Small, safe rendering: escape everything, then allow **bold**, `code` and "- " lists.
+function render(text) {
+  const lines = escapeHtml(text.trim()).split("\n");
+  let html = "", inList = false;
+  for (const line of lines) {
+    const item = line.match(/^\s*[-*•]\s+(.*)/);
+    if (item && !inList) { html += "<ul>"; inList = true; }
+    if (!item && inList) { html += "</ul>"; inList = false; }
+    html += item ? `<li>${item[1]}</li>` : line + "\n";
+  }
+  if (inList) html += "</ul>";
+  return html.replace(/\n+<ul>/g, "<ul>").replace(/\n{3,}/g, "\n\n")      // no gaps around lists
+             .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+             .replace(/`([^`\n]+)`/g, "<code>$1</code>");
+}
+
+const TOOL_NAMES = {current_status: "live status", recent_decisions: "decision log",
+  metrics_timeline: "traffic and latency", build_changes: "git changes", watcher_policy: "SLO policy"};
+
+function addMessage(role, text, extra = {}) {
+  $("intro")?.remove();
+  const div = document.createElement("div");
+  div.className = `msg ${role}` + (extra.error ? " error" : "");
+  if (role === "user") div.textContent = text;
+  else {
+    div.innerHTML = `<div class="text">${render(text)}</div>`;
+    if (extra.tools && extra.tools.length) {
+      const names = [...new Set(extra.tools.map((t) => TOOL_NAMES[t.tool] || t.tool))];
+      const used = document.createElement("div");
+      used.className = "used";
+      used.textContent = `Looked at: ${names.join(", ")} (${extra.seconds}s)`;
+      div.appendChild(used);
+    }
+  }
+  $("log").appendChild(div);
+  div.scrollIntoView({block: "end", behavior: "smooth"});
+  return div;
+}
+
+async function ask(question) {
+  addMessage("user", question);
+  const waiting = addMessage("bot", "Looking at the data…");
+  waiting.querySelector(".text").classList.add("thinking");
+  $("send").disabled = true;
+  try {
+    const res = await fetch("/api/ask", {method: "POST", headers: {"Content-Type": "application/json"},
+                                         body: JSON.stringify({question, history: turns.slice(-6)})});
+    const body = await res.json();
+    waiting.remove();
+    if (!res.ok) { addMessage("bot", body.detail || `Request failed (HTTP ${res.status}).`, {error: true}); return; }
+    addMessage("bot", body.answer || "No answer came back.", {tools: body.tools_used, seconds: body.seconds, error: !body.ok});
+    turns.push({role: "user", content: question}, {role: "assistant", content: body.answer || ""});
+  } catch (err) {
+    waiting.remove();
+    addMessage("bot", `Could not reach the assistant: ${err.message}. Check that the chatops pod is running.`, {error: true});
+  } finally {
+    $("send").disabled = false;
+    $("q").focus();
+  }
+}
+
+$("ask").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const q = $("q").value.trim();
+  if (!q) return;
+  $("q").value = "";
+  ask(q);
+});
+document.querySelectorAll(".starters button").forEach((b) => b.addEventListener("click", () => ask(b.textContent)));
+
+const KIND = {ROLLBACK: "rollback", ABORT: "rollback", SCALE_UP: "scale", SCALE_RESTORE: "scale",
+              PROMOTE: "good", RECOVERED: "good", ALERT: "alert", NO_DATA: "alert"};
+const WORDS = {ROLLBACK: "Rolled back", ABORT: "Stopped a build", SCALE_UP: "Scaled up", SCALE_RESTORE: "Scale restored",
+               PROMOTE: "Promoted", RECOVERED: "Recovered", ALERT: "Needs a human", NO_DATA: "No logs", WARN: "Unusual pattern"};
+
+async function refreshFeed() {
+  try {
+    const items = await (await fetch("/api/feed")).json();
+    $("empty").hidden = items.length > 0;
+    if (items.length === seen) return;
+    const list = $("timeline");
+    list.innerHTML = "";
+    items.slice().reverse().forEach((it, i) => {
+      const li = document.createElement("li");
+      li.className = `k-${KIND[it.decision] || "other"}` + (i < items.length - seen && seen > 0 ? " fresh" : "");
+      li.innerHTML = `<div class="head"><span class="time num"></span><span class="what"></span><span class="ver num"></span></div>
+                      <p class="text"></p><div class="by"></div>`;
+      li.querySelector(".time").textContent = it.time || "";
+      li.querySelector(".what").textContent = WORDS[it.decision] || it.decision;
+      li.querySelector(".ver").textContent = it.version || "";
+      li.querySelector(".text").textContent = it.text || "";
+      li.querySelector(".by").textContent = (it.component === "canary-gate" ? "Canary gate" : "Watcher")
+                                            + (it.llm ? ", explained by the assistant" : "");
+      list.appendChild(li);
+    });
+    seen = items.length;
+  } catch (_) { /* next poll retries */ }
+}
+
+async function refreshStatus() {
+  try {
+    const res = await fetch("/api/status");
+    if (!res.ok) throw new Error();
+    const s = await res.json();
+    const cls = {OK: "ok", WARN: "ok", ROLLBACK: "bad", ALERT: "bad", NO_DATA: "bad", ERROR: "bad"}[s.decision] || "hold";
+    $("state").className = `state ${cls}`;
+    $("state").textContent = s.decision;
+    $("version").textContent = `${s.live_version} live for ${s.live_for_minutes} min`;
+    const a = s.autoscaler || {}, t = s.traffic || {};
+    $("detail").textContent = `${a.pods}/${a.max} pods, ${t.current_rps} req/s, checked ${s.checked_at}`;
+  } catch (_) {
+    $("state").className = "state bad";
+    $("state").textContent = "watcher unreachable";
+  }
+}
+
+refreshFeed(); refreshStatus();
+setInterval(refreshFeed, 5000);
+setInterval(refreshStatus, 15000);
+</script>
+</body>
+</html>

@@ -19,11 +19,21 @@ platform_services:
     sources: [aiops/common, aiops/watcher, aiops/tests]   # policy.yaml included
     test_target: test
     runtime_target: runtime
+  - name: chatops
+    context: aiops
+    dockerfile: aiops/chatops/Dockerfile
+    sources: [aiops/common, aiops/chatops, aiops/tests]
+    test_target: test
+    runtime_target: runtime
   - name: traffic-gen
     context: loadtest/traffic_gen
     dockerfile: loadtest/traffic_gen/Dockerfile
     sources: [loadtest/traffic_gen]
 
-platform_deployments: [canary-gate, watcher, traffic-gen]
+platform_deployments: [canary-gate, watcher, chatops, traffic-gen]
 canary_gate_node_port: 30081
 watcher_node_port: 30082
+chatops_node_port: 30083
+
+# The ChatOps bot's Groq key: read from Vault, stored as this Kubernetes Secret.
+chatops_secret_name: chatops-groq

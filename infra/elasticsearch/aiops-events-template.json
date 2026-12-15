@@ -22,6 +22,10 @@
         "intended":       { "type": "keyword" },
         "executed":       { "type": "boolean" },
         "dry_run":        { "type": "boolean" },
+        "explains":         { "type": "keyword" },
+        "llm":              { "type": "boolean" },
+        "source_component": { "type": "keyword" },
+        "event_time":       { "type": "date" },
         "target": { "properties": {
           "from_image": { "type": "keyword" }, "to_image": { "type": "keyword" },
           "max_replicas": { "type": "integer" }, "original_max": { "type": "integer" } } },
