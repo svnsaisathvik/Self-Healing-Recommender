@@ -1,0 +1,88 @@
+# Deploys the platform services (canary gate, traffic generator):
+#   build + test each image only if its sources changed -> push (dockerhub) or
+#   load into minikube (local) -> apply k8s/platform/ with those tags -> wait.
+
+- name: Check settings
+  ansible.builtin.assert:
+    that: image_source in ['local', 'dockerhub']
+    fail_msg: "image_source must be 'local' or 'dockerhub'"
+    quiet: true
+
+- name: Build and publish the images that changed
+  block:
+    - name: Read the Docker Hub token from Vault and log in
+      ansible.builtin.include_role:
+        name: dockerhub
+      when: image_source == 'dockerhub'
+
+    - name: Start with no images chosen
+      ansible.builtin.set_fact:
+        platform_images: {}
+        platform_repo_prefix: "{{ dockerhub.username ~ '/' if image_source == 'dockerhub' else '' }}"
+
+    - name: Prepare each service's image
+      ansible.builtin.include_tasks: service.yml
+      loop: "{{ platform_services }}"
+      loop_control:
+        loop_var: svc
+        label: "{{ svc.name }}"
+  always:
+    - name: Log out of Docker Hub
+      ansible.builtin.include_role:
+        name: dockerhub
+        tasks_from: logout
+      when: image_source == 'dockerhub'
+
+- name: Apply the manifests with these images
+  block:
+    - name: Create a temporary overlay folder
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: -platform-deploy
+      register: platform_overlay_dir
+      changed_when: false            # scratch folder, not a change to the system
+
+    - name: Write the overlay that sets each image
+      ansible.builtin.template:
+        src: kustomization.yaml.j2
+        dest: "{{ platform_overlay_dir.path }}/kustomization.yaml"
+        mode: "0644"
+      changed_when: false            # scratch file, not a change to the system
+
+    - name: Apply canary-gate and traffic-gen
+      kubernetes.core.k8s:
+        state: present
+        apply: true
+        definition: "{{ lookup('kubernetes.core.kustomize', dir=platform_overlay_dir.path) }}"
+  always:
+    - name: Remove the temporary overlay folder
+      ansible.builtin.file:
+        path: "{{ platform_overlay_dir.path }}"
+        state: absent
+      when: platform_overlay_dir.path is defined
+      changed_when: false            # scratch folder, not a change to the system
+
+- name: Wait for the rollouts
+  ansible.builtin.command: >-
+    kubectl -n {{ k8s_namespace }} rollout status deployment/{{ item }} --timeout=180s
+  loop: "{{ platform_deployments }}"
+  changed_when: false
+
+- name: Find the node address
+  kubernetes.core.k8s_info:
+    kind: Node
+  register: platform_nodes
+
+- name: Check the canary gate answers on its NodePort
+  ansible.builtin.uri:
+    url: >-
+      http://{{ (platform_nodes.resources[0].status.addresses
+                 | selectattr('type', 'equalto', 'InternalIP') | first).address }}:{{ canary_gate_node_port }}/health
+  register: platform_gate_health
+  until: platform_gate_health.status == 200
+  retries: 15
+  delay: 2
+
+- name: Show the images in use
+  ansible.builtin.debug:
+    msg: "{{ platform_images }}"

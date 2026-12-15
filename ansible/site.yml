@@ -1,7 +1,10 @@
-# Everything: set up the laptop, then deploy.
+# Everything: set up the laptop, deploy the platform services, then the app.
 #   cd ansible && ansible-playbook -i inventory.ini site.yml -e image_tag=build-1
 - name: Setup
   ansible.builtin.import_playbook: setup.yml
+
+- name: Platform services
+  ansible.builtin.import_playbook: platform.yml
 
 - name: Deploy
   ansible.builtin.import_playbook: deploy.yml

@@ -1,0 +1,10 @@
+# Waits for the canary gate's verdict on the canary build (Jenkins, after
+# "Deploy canary"). PROMOTE: exits 0 and Jenkins promotes. ABORT: removes the
+# canary and exits 1 with the gate's reason.
+#
+#   cd ansible && ansible-playbook -i inventory.ini canary-verdict.yml -e image_tag=build-12
+- name: Canary verdict
+  hosts: control
+  gather_facts: false
+  roles:
+    - canary_verdict

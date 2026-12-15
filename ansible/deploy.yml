@@ -1,8 +1,10 @@
-# Deploys one build of the recommender to minikube (Jenkins runs this in Step 6).
+# Deploys one build of the recommender to minikube. Jenkins runs it twice per
+# release: first as a canary, then (after the canary gate's PROMOTE) as stable.
 #
 #   cd ansible
-#   ansible-playbook -i inventory.ini deploy.yml -e image_tag=build-2
-#   ansible-playbook -i inventory.ini deploy.yml -e image_tag=build-2 -e image_source=dockerhub
+#   ansible-playbook -i inventory.ini deploy.yml -e image_tag=build-2                          # stable (promote)
+#   ansible-playbook -i inventory.ini deploy.yml -e image_tag=build-2 -e deploy_track=canary   # one canary pod
+#   add -e image_source=dockerhub to push through Docker Hub (Jenkins does)
 - name: Deploy the recommender
   hosts: control
   gather_facts: false

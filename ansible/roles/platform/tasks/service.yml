@@ -1,0 +1,76 @@
+# One platform service: choose its tag, build + test + publish it if that tag
+# does not exist yet, and remember the image reference for the overlay.
+
+- name: Hash the sources of {{ svc.name }}
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      find {{ svc.sources | join(' ') }} -type f
+      ! -path '*/__pycache__/*' ! -path '*/.pytest_cache/*' ! -name '*.pyc' -print0
+      | LC_ALL=C sort -z | xargs -0 sha1sum | sha1sum | cut -c1-12
+    chdir: "{{ project_root }}"
+    executable: /bin/bash
+  register: platform_hash
+  changed_when: false
+
+- name: Name the image
+  ansible.builtin.set_fact:
+    platform_tag: "src-{{ platform_hash.stdout }}"
+    platform_repo: "{{ platform_repo_prefix }}{{ svc.name }}"
+
+- name: Check Docker Hub for {{ platform_repo }}:{{ platform_tag }}
+  ansible.builtin.uri:
+    url: "https://hub.docker.com/v2/namespaces/{{ dockerhub.username }}/repositories/{{ svc.name }}/tags/{{ platform_tag }}"
+    status_code: [200, 404]
+  register: platform_hub_tag
+  when: image_source == 'dockerhub'
+
+- name: Check minikube for {{ svc.name }}:{{ platform_tag }}
+  ansible.builtin.command: minikube image ls
+  register: platform_minikube_images
+  changed_when: false
+  when: image_source == 'local'
+
+- name: Decide whether to build
+  ansible.builtin.set_fact:
+    platform_needs_build: >-
+      {{ (image_source == 'dockerhub' and platform_hub_tag.status == 404)
+         or (image_source == 'local'
+             and ('docker.io/library/' ~ svc.name ~ ':' ~ platform_tag) not in platform_minikube_images.stdout_lines) }}
+
+- name: Build, test and publish {{ svc.name }}
+  when: platform_needs_build | bool
+  block:
+    - name: Run the tests (Dockerfile stage "{{ svc.test_target | default('') }}")
+      ansible.builtin.command:
+        argv: [docker, build, --target, "{{ svc.test_target }}", -f, "{{ svc.dockerfile }}", "{{ svc.context }}"]
+        chdir: "{{ project_root }}"
+      when: svc.test_target is defined
+      changed_when: false
+
+    - name: Build {{ svc.name }}:{{ platform_tag }}
+      ansible.builtin.command:
+        argv: >-
+          {{ ['docker', 'build', '--label', 'built-by=ansible-platform',
+              '-t', svc.name ~ ':' ~ platform_tag, '-f', svc.dockerfile]
+             + (['--target', svc.runtime_target] if svc.runtime_target is defined else [])
+             + [svc.context] }}
+        chdir: "{{ project_root }}"
+      changed_when: true
+
+    - name: Push {{ platform_repo }}:{{ platform_tag }}
+      community.docker.docker_image:
+        name: "{{ svc.name }}:{{ platform_tag }}"
+        repository: "{{ platform_repo }}:{{ platform_tag }}"
+        source: local
+        push: true
+      when: image_source == 'dockerhub'
+
+    - name: Load {{ svc.name }}:{{ platform_tag }} into minikube
+      ansible.builtin.command: "minikube image load {{ svc.name }}:{{ platform_tag }}"
+      when: image_source == 'local'
+      changed_when: true
+
+- name: Remember the image
+  ansible.builtin.set_fact:
+    platform_images: "{{ platform_images | combine({svc.name: {'repo': platform_repo, 'tag': platform_tag}}) }}"

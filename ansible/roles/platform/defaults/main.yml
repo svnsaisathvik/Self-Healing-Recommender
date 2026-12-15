@@ -1,0 +1,22 @@
+# Platform services deployed beside the recommender (k8s/platform/).
+platform_manifest_dir: "{{ project_root }}/k8s/platform"
+
+# local: build here and load into minikube; dockerhub: push, minikube pulls.
+image_source: local
+
+# Each image is tagged src-<hash of its source folders>, so it is rebuilt (and
+# its tests re-run) only when one of those files changes.
+platform_services:
+  - name: canary-gate
+    context: aiops
+    dockerfile: aiops/canary_gate/Dockerfile
+    sources: [aiops/common, aiops/canary_gate, aiops/tests]
+    test_target: test          # Dockerfile stage that runs pytest
+    runtime_target: runtime
+  - name: traffic-gen
+    context: loadtest/traffic_gen
+    dockerfile: loadtest/traffic_gen/Dockerfile
+    sources: [loadtest/traffic_gen]
+
+platform_deployments: [canary-gate, traffic-gen]
+canary_gate_node_port: 30081

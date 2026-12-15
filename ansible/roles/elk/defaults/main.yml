@@ -1,0 +1,34 @@
+# ELK stack (Docker on this laptop) + Filebeat (DaemonSet in minikube).
+elk_infra_dir: "{{ project_root }}/infra"
+elk_compose_dir: "{{ elk_infra_dir }}/elk"
+elk_filebeat_dir: "{{ elk_infra_dir }}/filebeat"
+elk_es_config_dir: "{{ elk_infra_dir }}/elasticsearch"
+elk_kibana_objects_file: "{{ elk_infra_dir }}/kibana/saved-objects.ndjson"
+
+elk_es_url: "http://127.0.0.1:9200"
+elk_kibana_url: "http://127.0.0.1:5601"
+
+# Docker network minikube runs on; its gateway is the laptop as the cluster
+# sees it (host.minikube.internal). Logstash and Elasticsearch are published
+# on that address so pods can reach them, and on 127.0.0.1 for this laptop.
+elk_minikube_network: minikube
+
+elk_ilm_policy_name: recommender-logs-retention
+
+# Index templates in infra/elasticsearch/ (installed when their file changes).
+elk_index_templates:
+  - { name: recommender-logs, file: index-template.json }        # app + platform logs
+  - { name: aiops-events, file: aiops-events-template.json }     # AIOps decisions
+elk_log_index_pattern: recommender-logs-*
+
+# Hash of the last imported Kibana objects, so the import runs only when the
+# file changes (or the dashboard is missing). Outside the repository.
+elk_state_dir: "{{ lookup('env', 'HOME') }}/.spe-elk"
+elk_kibana_dashboard_id: recommender-overview
+
+# After setup, send one request to the app and wait until that exact request
+# shows up in Elasticsearch (proves Filebeat -> Logstash -> Elasticsearch).
+elk_end_to_end_check: true
+
+# Page Kibana opens at http://localhost:5601 (its default start page needs security on).
+elk_kibana_start_page: "/app/dashboards#/view/{{ elk_kibana_dashboard_id }}"

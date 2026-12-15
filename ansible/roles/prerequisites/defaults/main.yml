@@ -1,6 +1,7 @@
 # Command-line tools the other roles call.
 prerequisites_commands:
   - { name: docker,   check: "docker version" }       # also fails if the daemon is down
+  - { name: docker compose, check: "docker compose version" }   # runs the ELK stack
   - { name: kubectl,  check: "kubectl version --client" }
   - { name: minikube, check: "minikube version --short" }
 

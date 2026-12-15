@@ -1,31 +1,56 @@
 # Deploys one build of the recommender to minikube:
 #   get the image into the cluster -> apply k8s/ with that image tag
 #   -> wait for the zero-downtime rollout -> check the new version answers.
+# deploy_track=stable updates every stable pod (and empties the canary);
+# deploy_track=canary puts the build on one canary pod and leaves stable as is.
 
 - name: Check deploy settings
   ansible.builtin.assert:
     that:
       - image_source in ['local', 'dockerhub']
+      - deploy_track in ['stable', 'canary']
       - image_tag | length > 0
-    fail_msg: "image_source must be 'local' or 'dockerhub' and image_tag must be set"
+    fail_msg: "image_source must be 'local' or 'dockerhub', deploy_track 'stable' or 'canary', and image_tag set"
     quiet: true
 
 - name: Get the image into the cluster ({{ image_source }})
   ansible.builtin.include_tasks: "image_{{ image_source }}.yml"
 
-- name: Apply the manifests with this image
+- name: Read the stable Deployment (a canary keeps its image)
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    namespace: "{{ k8s_namespace }}"
+    name: recommender-stable
+  register: recommender_stable_current
+
+- name: Stop if there is no stable version to compare a canary with
+  ansible.builtin.assert:
+    that: deploy_track == 'stable' or recommender_stable_current.resources | length > 0
+    fail_msg: "No recommender-stable yet. Deploy once with deploy_track=stable first."
+    quiet: true
+
+- name: Choose each Deployment's image
+  ansible.builtin.set_fact:
+    recommender_canary_image: "{{ recommender_image_repo }}:{{ image_tag }}"
+    recommender_stable_image: >-
+      {{ recommender_image_repo ~ ':' ~ image_tag if deploy_track == 'stable'
+         else recommender_stable_current.resources[0].spec.template.spec.containers[0].image }}
+
+- name: Apply the manifests with these images
   block:
     - name: Create a temporary overlay folder
       ansible.builtin.tempfile:
         state: directory
         suffix: -recommender-deploy
       register: recommender_overlay_dir
+      changed_when: false            # scratch folder, not a change to the system
 
     - name: Write the overlay that sets the image and tag
       ansible.builtin.template:
         src: kustomization.yaml.j2
         dest: "{{ recommender_overlay_dir.path }}/kustomization.yaml"
         mode: "0644"
+      changed_when: false            # scratch file, not a change to the system
 
     - name: Apply namespace, deployments, service and HPA
       kubernetes.core.k8s:
@@ -38,12 +63,28 @@
         path: "{{ recommender_overlay_dir.path }}"
         state: absent
       when: recommender_overlay_dir.path is defined
+      changed_when: false            # scratch folder, not a change to the system
 
-- name: Wait for the stable rollout (new pods ready before old ones stop)
-  ansible.builtin.command: >-
-    kubectl -n {{ k8s_namespace }} rollout status deployment/recommender-stable
-    --timeout={{ rollout_timeout }}
-  changed_when: false
+- name: Wait for the rollout (new pods ready before old ones stop)
+  block:
+    - name: Wait for recommender-{{ deploy_track }}
+      ansible.builtin.command: >-
+        kubectl -n {{ k8s_namespace }} rollout status deployment/recommender-{{ deploy_track }}
+        --timeout={{ rollout_timeout }}
+      changed_when: false
+  rescue:
+    # A canary that cannot even start is removed at once; stable keeps serving.
+    - name: Remove the failed canary
+      kubernetes.core.k8s_scale:
+        kind: Deployment
+        namespace: "{{ k8s_namespace }}"
+        name: recommender-canary
+        replicas: 0
+      when: deploy_track == 'canary'
+
+    - name: Stop here
+      ansible.builtin.fail:
+        msg: "recommender-{{ deploy_track }} did not become ready within {{ rollout_timeout }}."
 
 - name: Smoke test through the Service
   when: smoke_test | bool
@@ -67,11 +108,11 @@
         return_content: true
       register: recommender_version
       until: recommender_version.status == 200 and recommender_version.json.version == expected_version
-      retries: 15
-      delay: 2
+      retries: "{{ smoke_retries | int }}"
+      delay: "{{ 1 if deploy_track == 'canary' else 2 }}"
 
     - name: Show what is live
       ansible.builtin.debug:
         msg: >-
-          Live: {{ recommender_version.json.version }} (commit {{ recommender_version.json.commit }})
-          at http://{{ recommender_node_ip }}:{{ app_node_port }}
+          Live ({{ deploy_track }}): {{ recommender_version.json.version }}
+          (commit {{ recommender_version.json.commit }}) at http://{{ recommender_node_ip }}:{{ app_node_port }}

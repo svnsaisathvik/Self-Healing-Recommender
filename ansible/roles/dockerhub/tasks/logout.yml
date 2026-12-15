@@ -1,0 +1,4 @@
+- name: Log out of Docker Hub (do not leave the token on disk)
+  community.docker.docker_login:
+    username: "{{ dockerhub.username | default(omit) }}"
+    state: absent

@@ -8,9 +8,17 @@ image_tag: build-1
 #               token read from Vault, then pulled by minikube
 image_source: local
 
+# stable: rolling update of every stable pod to this build; the canary goes back
+#         to 0 pods (this is also "promote" after a canary passed the gate).
+# canary: this build on one canary pod beside the unchanged stable pods; the
+#         canary gate then judges it (canary-verdict.yml).
+deploy_track: stable
+
 rollout_timeout: 180s
 
 # After the rollout, GET /version through the Service until it reports this
 # version (images are built with APP_VERSION equal to the tag).
+# The canary is 1 pod of 3-7 behind the Service, so it needs more tries.
 smoke_test: true
 expected_version: "{{ image_tag }}"
+smoke_retries: "{{ 60 if deploy_track == 'canary' else 15 }}"

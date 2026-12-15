@@ -1,0 +1,206 @@
+# Log pipeline for the recommender:
+#   Elasticsearch + Logstash + Kibana in Docker (infra/elk/docker-compose.yml)
+#   -> index template + 7-day retention -> Kibana data view and dashboard
+#   -> Filebeat DaemonSet in minikube -> check one request reaches Elasticsearch.
+# Talks to the Elasticsearch and Kibana HTTP APIs with the uri module.
+
+# ------------------------------------------------------------ the ELK stack
+- name: Read the minikube Docker network
+  community.docker.docker_network_info:
+    name: "{{ elk_minikube_network }}"
+  register: elk_network
+
+- name: Stop if minikube's network is missing
+  ansible.builtin.assert:
+    that: elk_network.exists
+    fail_msg: "Docker network '{{ elk_minikube_network }}' not found. Is minikube running with the docker driver?"
+    quiet: true
+
+- name: Keep the laptop's address on that network
+  ansible.builtin.set_fact:
+    elk_cluster_ip: "{{ elk_network.network.IPAM.Config[0].Gateway }}"
+
+- name: Start Elasticsearch, Logstash and Kibana (waits until all three are healthy)
+  community.docker.docker_compose_v2:
+    project_src: "{{ elk_compose_dir }}"
+    state: present
+    pull: missing
+    wait: true
+    wait_timeout: 600
+  environment:
+    ELK_CLUSTER_IP: "{{ elk_cluster_ip }}"
+
+# ------------------------------------------- index settings and retention
+# Each JSON file's hash is stored in its _meta, so a PUT happens only when the
+# file changed (Elasticsearch rewrites the bodies, so they cannot be compared).
+- name: Load the retention policy
+  ansible.builtin.set_fact:
+    elk_ilm_body: >-
+      {{ lookup('file', elk_es_config_dir ~ '/ilm-policy.json') | from_json
+         | combine({'policy': {'_meta': {'source_hash': lookup('file', elk_es_config_dir ~ '/ilm-policy.json') | hash('sha1')}}}, recursive=true) }}
+
+- name: Read the current retention policy
+  ansible.builtin.uri:
+    url: "{{ elk_es_url }}/_ilm/policy/{{ elk_ilm_policy_name }}"
+    status_code: [200, 404]
+  register: elk_ilm_current
+
+- name: Write the retention policy (delete indices after 7 days)
+  ansible.builtin.uri:
+    url: "{{ elk_es_url }}/_ilm/policy/{{ elk_ilm_policy_name }}"
+    method: PUT
+    body_format: json
+    body: "{{ elk_ilm_body }}"
+  when: >-
+    elk_ilm_current.status == 404 or
+    elk_ilm_current.json[elk_ilm_policy_name].policy._meta.source_hash | default('')
+    != elk_ilm_body.policy._meta.source_hash
+  changed_when: true
+
+- name: Read the current index templates
+  ansible.builtin.uri:
+    url: "{{ elk_es_url }}/_index_template/{{ item.name }}"
+    status_code: [200, 404]
+  loop: "{{ elk_index_templates }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: elk_templates_current
+
+- name: Write the index templates that changed (field types, 1 shard, no replicas)
+  vars:
+    elk_template_hash: "{{ lookup('file', elk_es_config_dir ~ '/' ~ item.item.file) | hash('sha1') }}"
+  ansible.builtin.uri:
+    url: "{{ elk_es_url }}/_index_template/{{ item.item.name }}"
+    method: PUT
+    body_format: json
+    body: >-
+      {{ lookup('file', elk_es_config_dir ~ '/' ~ item.item.file) | from_json
+         | combine({'_meta': {'source_hash': elk_template_hash}}, recursive=true) }}
+  loop: "{{ elk_templates_current.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: >-
+    item.status == 404 or
+    item.json.index_templates[0].index_template._meta.source_hash | default('') != elk_template_hash
+  changed_when: true
+
+# ------------------------------------------------- Kibana data view + dashboard
+- name: Create the local state folder
+  ansible.builtin.file:
+    path: "{{ elk_state_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Read the hash of the last imported Kibana objects
+  ansible.builtin.slurp:
+    src: "{{ elk_state_dir }}/kibana-objects.sha1"
+  register: elk_kibana_last_hash
+  failed_when: false
+
+- name: Check the dashboard exists in Kibana
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/saved_objects/dashboard/{{ elk_kibana_dashboard_id }}"
+    status_code: [200, 404]
+  register: elk_dashboard_current
+
+- name: Decide whether to import the Kibana objects
+  ansible.builtin.set_fact:
+    elk_kibana_hash: "{{ lookup('file', elk_kibana_objects_file) | hash('sha1') }}"
+    elk_kibana_import: >-
+      {{ elk_dashboard_current.status == 404
+         or (elk_kibana_last_hash.content | default('') | b64decode | trim)
+            != (lookup('file', elk_kibana_objects_file) | hash('sha1')) }}
+
+- name: Import the data view, saved search, visualisations and dashboard
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/saved_objects/_import?overwrite=true"
+    method: POST
+    headers: { kbn-xsrf: "true" }
+    body_format: form-multipart
+    body:
+      file:
+        filename: "{{ elk_kibana_objects_file }}"
+        mime_type: application/ndjson
+  register: elk_kibana_result
+  failed_when: elk_kibana_result.status != 200 or not elk_kibana_result.json.success
+  when: elk_kibana_import | bool
+  changed_when: true
+
+- name: Remember the imported file's hash
+  ansible.builtin.copy:
+    content: "{{ elk_kibana_hash }}\n"
+    dest: "{{ elk_state_dir }}/kibana-objects.sha1"
+    mode: "0600"
+  when: elk_kibana_import | bool
+
+# Kibana's own start page ("Elasticsearch home") asks the security API about
+# API keys and fails because security is off; open the dashboard instead.
+# (/api/kibana/settings is an internal Kibana API, hence the extra header.)
+- name: Read Kibana's start page setting
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/kibana/settings"
+    headers: { x-elastic-internal-origin: kibana }
+  register: elk_kibana_settings
+
+- name: Make the dashboard Kibana's start page
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/kibana/settings"
+    method: POST
+    headers: { kbn-xsrf: "true", x-elastic-internal-origin: kibana }
+    body_format: json
+    body:
+      changes:
+        defaultRoute: "{{ elk_kibana_start_page }}"
+  when: elk_kibana_settings.json.settings.defaultRoute.userValue | default('') != elk_kibana_start_page
+  changed_when: true
+
+# ------------------------------------------------------ Filebeat in minikube
+- name: Apply Filebeat (namespace, read-only RBAC, config, DaemonSet)
+  kubernetes.core.k8s:
+    state: present
+    apply: true
+    definition: "{{ lookup('kubernetes.core.kustomize', dir=elk_filebeat_dir) }}"
+
+- name: Wait for Filebeat to be running
+  ansible.builtin.command: kubectl -n logging rollout status daemonset/filebeat --timeout=180s
+  changed_when: false
+
+# ----------------------------------------------------------- end-to-end check
+- name: Check a request travels from the app to Elasticsearch
+  when: elk_end_to_end_check | bool
+  block:
+    - name: Find the node address
+      kubernetes.core.k8s_info:
+        kind: Node
+      register: elk_nodes
+
+    - name: Check the recommender is deployed
+      kubernetes.core.k8s_info:
+        kind: Service
+        namespace: "{{ k8s_namespace }}"
+        name: recommender
+      register: elk_app_service
+
+    - name: Send one request to the app
+      ansible.builtin.uri:
+        url: >-
+          http://{{ (elk_nodes.resources[0].status.addresses
+                     | selectattr('type', 'equalto', 'InternalIP') | first).address }}:{{ app_node_port }}/users?n=1
+      register: elk_probe
+      when: elk_app_service.resources | length > 0
+
+    - name: Wait until that request (id {{ elk_probe.x_request_id | default('-') }}) is searchable
+      ansible.builtin.uri:
+        url: "{{ elk_es_url }}/{{ elk_log_index_pattern }}/_count?q=app.req:{{ elk_probe.x_request_id }}"
+      register: elk_probe_count
+      until: elk_probe_count.status == 200 and elk_probe_count.json.count > 0
+      retries: 30
+      delay: 3
+      when: elk_probe is not skipped
+
+- name: Show where to look
+  ansible.builtin.debug:
+    msg:
+      - "Kibana:        {{ elk_kibana_url }}  (Dashboards -> Recommender overview)"
+      - "Elasticsearch: {{ elk_es_url }}  (pods use http://host.minikube.internal:9200)"
+      - "Logs index:    {{ elk_log_index_pattern }}, kept 7 days"

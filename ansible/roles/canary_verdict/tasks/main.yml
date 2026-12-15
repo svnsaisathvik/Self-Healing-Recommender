@@ -1,0 +1,91 @@
+# Asks the canary gate whether the canary build may replace stable:
+#   find when the canary pod became ready -> POST /evaluate until it is not
+#   WAIT -> save the verdict -> on ABORT remove the canary and fail the run.
+# On PROMOTE nothing changes here; Jenkins then runs deploy.yml (track stable).
+
+- name: Check settings
+  ansible.builtin.assert:
+    that: image_tag | length > 0
+    fail_msg: "Pass the canary build: -e image_tag=build-N"
+    quiet: true
+
+- name: Judge the canary
+  block:
+    - name: Find the canary pod
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: "{{ k8s_namespace }}"
+        label_selectors: [app=recommender, track=canary]
+      register: canary_pods
+
+    - name: Keep the ready canary pod running {{ image_tag }}
+      ansible.builtin.set_fact:
+        canary_pod: >-
+          {{ canary_pods.resources
+             | selectattr('status.phase', 'equalto', 'Running')
+             | selectattr('spec.containers.0.image', 'search', ':' ~ image_tag ~ '$')
+             | list | first | default({}) }}
+
+    - name: Stop if that canary is not running
+      ansible.builtin.assert:
+        that: canary_pod | length > 0
+        fail_msg: "No running canary pod with image tag {{ image_tag }}. Run deploy.yml -e deploy_track=canary first."
+        quiet: true
+
+    - name: Note when it became ready (start of the observation window)
+      ansible.builtin.set_fact:
+        canary_since: >-
+          {{ (canary_pod.status.conditions | selectattr('type', 'equalto', 'Ready') | first).lastTransitionTime }}
+
+    - name: Find the node address
+      kubernetes.core.k8s_info:
+        kind: Node
+      register: canary_nodes
+
+    - name: Ask the canary gate until it decides (canary ready since {{ canary_since }})
+      ansible.builtin.uri:
+        url: >-
+          http://{{ (canary_nodes.resources[0].status.addresses
+                     | selectattr('type', 'equalto', 'InternalIP') | first).address }}:{{ canary_gate_node_port }}/evaluate
+        method: POST
+        body_format: json
+        body: { version: "{{ image_tag }}", since: "{{ canary_since }}" }
+        status_code: [200, 503]          # 503: Elasticsearch briefly unavailable, keep asking
+        timeout: 30
+      register: canary_verdict
+      until: canary_verdict.status == 200 and canary_verdict.json.decision != 'WAIT'
+      retries: "{{ canary_poll_retries }}"
+      delay: "{{ canary_poll_delay }}"
+
+    - name: Save the verdict for Jenkins
+      ansible.builtin.copy:
+        content: "{{ canary_verdict.json | to_nice_json }}\n"
+        dest: "{{ canary_verdict_file }}"
+        mode: "0644"
+
+    - name: Show the verdict
+      ansible.builtin.debug:
+        msg:
+          - "{{ canary_verdict.json.decision }}: {{ canary_verdict.json.reason }}"
+          - "canary {{ image_tag }}: {{ canary_verdict.json.canary }}"
+          - "stable {{ canary_verdict.json.stable_version }}: {{ canary_verdict.json.stable }}"
+          - "observed {{ canary_verdict.json.elapsed_s }} s"
+  rescue:
+    - name: Keep the error
+      ansible.builtin.set_fact:
+        canary_error: "{{ ansible_failed_result.msg | default('canary gate did not answer') }}"
+
+- name: Remove the canary (ABORT, or no verdict)
+  kubernetes.core.k8s_scale:
+    kind: Deployment
+    namespace: "{{ k8s_namespace }}"
+    name: recommender-canary
+    replicas: 0
+  when: canary_error is defined or canary_verdict.json.decision != 'PROMOTE'
+
+- name: Fail the release
+  ansible.builtin.fail:
+    msg: >-
+      {{ 'Canary gate: ABORT ' ~ image_tag ~ ': ' ~ canary_verdict.json.reason
+         if canary_error is not defined else 'Canary check failed: ' ~ canary_error }}
+  when: canary_error is defined or canary_verdict.json.decision != 'PROMOTE'

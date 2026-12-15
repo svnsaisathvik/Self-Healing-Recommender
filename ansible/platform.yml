@@ -1,0 +1,11 @@
+# Deploys the platform services (canary gate, traffic generator) to minikube.
+# Rebuilds an image only when its source folder changed. Jenkins runs this on
+# every build, before the canary.
+#
+#   cd ansible && ansible-playbook -i inventory.ini platform.yml
+#   ansible-playbook -i inventory.ini platform.yml -e image_source=dockerhub
+- name: Deploy the platform services
+  hosts: control
+  gather_facts: false
+  roles:
+    - platform

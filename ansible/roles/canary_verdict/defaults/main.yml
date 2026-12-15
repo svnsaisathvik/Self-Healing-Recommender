@@ -1,0 +1,11 @@
+# Which canary build to judge (Jenkins passes -e image_tag=build-N).
+image_tag: ""
+canary_gate_node_port: 30081
+
+# Poll the gate every 10 s. It answers WAIT for at least 2 minutes and gives up
+# (ABORT) after 5, so 45 polls (7.5 min) always end with a verdict.
+canary_poll_delay: 10
+canary_poll_retries: 45
+
+# The verdict as JSON, for Jenkins to archive next to the build.
+canary_verdict_file: "{{ project_root }}/canary-verdict.json"
